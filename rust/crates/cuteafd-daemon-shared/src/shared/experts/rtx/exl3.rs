@@ -746,9 +746,18 @@ impl<'a> Exl3Tp2<'a> {
     /// Named physical requests for callers which reconcile each allocation.
     pub fn whole_allocation_layout(package: &Path, rows: usize, geometry: ExpertGeometry,
         selection: RtxSelectionPolicy) -> Result<Vec<(String, usize)>> {
+        let out = Self::allocation_layout_for_selection(package, rows, geometry, selection, Exl3Prefill::A16)?;
+        ensure!(out.iter().map(|(_, bytes)| bytes).sum::<usize>() ==
+            Self::whole_workspace_bytes(package, rows, geometry, selection)?, "EXL3 named workspace total differs");
+        Ok(out)
+    }
+
+    /// Physical receipt names for the selected exports, including private capacity state.
+    pub fn allocation_layout_for_selection(package: &Path, rows: usize, geometry: ExpertGeometry,
+        selection: RtxSelectionPolicy, prefill: Exl3Prefill) -> Result<Vec<(String, usize)>> {
         use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout;
         let policy = Exl3RowPolicy::for_geometry(geometry);
-        let directories = selected_directories(package, rows, policy, selection, Exl3Prefill::A16)?;
+        let directories = selected_directories(package, rows, policy, selection, prefill)?;
         let manifests = directories.iter().map(|path| -> Result<serde_json::Value> {
             Ok(serde_json::from_slice(&crate::shared::experts::exl3::read_export_manifest_bytes(path, None)?)?)
         }).collect::<Result<Vec<_>>>()?;
@@ -764,8 +773,6 @@ impl<'a> Exl3Tp2<'a> {
             .into_iter().map(|(name, bytes)| Ok((name, usize::try_from(bytes)?)))
             .collect::<Result<Vec<_>>>()?;
         out.push(("output".into(), output_bytes(geometry, rows)?));
-        ensure!(out.iter().map(|(_, bytes)| bytes).sum::<usize>() ==
-            Self::whole_workspace_bytes(package, rows, geometry, selection)?, "EXL3 named workspace total differs");
         Ok(out)
     }
 

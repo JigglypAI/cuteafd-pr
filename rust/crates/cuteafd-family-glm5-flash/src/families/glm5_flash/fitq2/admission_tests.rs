@@ -172,20 +172,22 @@ fn glmf_fitq2_admit_local() -> Result<()> {
                 .iter()
                 .filter(|a| a.group == "FITQ RTX workspace")
                 .collect();
-            assert_eq!(charges.len(), tp);
-            for charge in charges {
-                assert_eq!(
-                    charge.bytes,
-                    workspace.requests.iter().sum::<usize>() as u64
-                );
-                let requests: Vec<_> = facts
-                    .allocation_granularity
+            assert_eq!(charges.len(), tp * (layout.owners.len() + 1));
+            let (_, specs) = routed::prepare(&admitted, &[3, 1][..tp], &package)?;
+            assert_eq!(specs.len(), tp);
+            for rank in 0..tp {
+                let location =
+                    cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8);
+                let mut actual = charges
                     .iter()
-                    .flat_map(|tail| &tail.backings)
-                    .filter(|b| b.backing == charge.id)
-                    .flat_map(|b| b.requests.iter().copied())
-                    .collect();
-                assert_eq!(requests, workspace.requests.map(|n| n as u64));
+                    .filter(|a| a.location == location)
+                    .map(|a| a.bytes)
+                    .collect::<Vec<_>>();
+                let mut expected = layout.owners.iter().map(|o| o.bytes).collect::<Vec<_>>();
+                expected.push(1024 * 4096 * 4);
+                actual.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(actual, expected);
             }
         }
     }
@@ -243,14 +245,16 @@ fn spark_split(local: usize, package: Option<&Path>) -> Result<()> {
     assert_eq!(admitted.working.spark_layers, &[43, 44][local..]);
     assert_eq!(admitted.fitq2_workspace.is_some(), local > 0);
     let facts = &admitted.solved.facts;
-    assert_eq!(
-        facts
-            .allocations
-            .iter()
-            .filter(|a| a.group == "FITQ RTX workspace")
-            .count(),
-        if local > 0 { 2 } else { 0 }
-    );
+    if let Some(package) = package {
+        routed::prepare(&admitted, &[1, 0], package)?;
+    } else {
+        assert!(
+            !facts
+                .allocations
+                .iter()
+                .any(|a| a.group == "FITQ RTX workspace")
+        );
+    }
     let (_, assignments) = workers.admitted();
     let workspace = workers.execution_owners().unwrap();
     for rank in 0..2 {
@@ -444,7 +448,35 @@ fn glmf_fitq2_auto_selects_only_the_admitted_prefix_and_suffix() -> Result<()> {
     };
     // Two waves need at least one real Spark layer. The solver can place
     // layer 43 locally even when the full Spark inventory exceeds capacity.
-    let (mixed, _, workers) = run(2, None, 96 << 30)?;
+    let (mut mixed, _, workers) = run(2, None, 96 << 30)?;
+    let (_, specs) = routed::prepare(&mixed, &[1, 0], rtx.path())?;
+    assert!(routed::prepare(&mixed, &[0, 1], rtx.path()).is_err());
+    let mut retained = mixed
+        .solved
+        .facts
+        .allocations
+        .iter()
+        .filter(|a| {
+            a.location == p::Location::coordinator(0)
+                && (a.category == cuteafd_core::memory_layout::Category::Experts
+                    || a.group == "FITQ RTX workspace")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    specs[0].verify(retained.clone())?;
+    // Preserve the total while moving one byte between distinct physical owners.
+    let mut scratch = retained
+        .iter_mut()
+        .filter(|a| a.group == "FITQ RTX workspace");
+    scratch.next().unwrap().bytes += 1;
+    scratch.next().unwrap().bytes -= 1;
+    assert!(specs[0].verify(retained).is_err());
+    mixed.placement.tp2.as_mut().unwrap().peak_bytes[1] += 1;
+    assert!(routed::prepare(&mixed, &[1, 0], rtx.path()).is_err());
+    mixed.placement.tp2.as_mut().unwrap().peak_bytes[1] -= 1;
+    mixed.fitq2_workspace.as_mut().unwrap().requests.swap(0, 1);
+    assert!(routed::prepare(&mixed, &[1, 0], rtx.path()).is_err());
+    mixed.fitq2_workspace.as_mut().unwrap().requests.swap(0, 1);
     assert_eq!(mixed.working.rtx_layers, [43]);
     assert_eq!(workers.unwrap().admitted().0, [44]);
     let cap = mixed
@@ -463,6 +495,7 @@ fn glmf_fitq2_auto_selects_only_the_admitted_prefix_and_suffix() -> Result<()> {
     let limit = Some(ResidentWeights(512 << 20));
     let (remote, _, workers) = run(2, limit, 96 << 30)?;
     assert!(remote.working.rtx_layers.is_empty());
+    assert!(routed::prepare(&remote, &[1, 0], &absent).is_err());
     assert!(remote.fitq2_workspace.is_none());
     assert_eq!(workers.unwrap().admitted().0, [43, 44]);
     assert!(

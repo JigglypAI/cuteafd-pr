@@ -19,8 +19,8 @@ use std::{collections::BTreeMap, rc::Rc};
 pub struct Rtx<'a> {
     pub devices: &'a [i32],
     pub policy: Policy,
-    /// Aligned scratch and FP32 output requests from the selected RTX package.
-    pub requests: [usize; 2],
+    /// Physical scratch owners and FP32 output, named by the RTX executor.
+    pub requests: Vec<(String, usize)>,
 }
 
 #[derive(Default)]
@@ -32,7 +32,7 @@ struct Prefix {
 struct Routed {
     spark: Rc<BTreeMap<usize, Vec<spark::Rank>>>,
     prefixes: BTreeMap<usize, Prefix>,
-    requests: [u64; 2],
+    requests: Vec<(String, usize)>,
 }
 
 impl Routed {
@@ -74,17 +74,24 @@ impl Routed {
             (first..=count).map(|n| (n, Prefix::default())).collect();
         if count == 0 {
             ensure!(
-                rtx.requests == [0; 2],
+                rtx.requests.is_empty(),
                 "unexpected RTX workspace without local layers"
             );
             return Ok(Self {
                 spark: Rc::default(),
                 prefixes,
-                requests: [0; 2],
+                requests: vec![],
             });
         }
+        let mut names = std::collections::BTreeSet::new();
+        for (name, bytes) in &rtx.requests {
+            ensure!(
+                !name.is_empty() && *bytes > 0 && names.insert(name.as_str()),
+                "invalid or duplicate FITQ workspace request {name}"
+            );
+        }
         ensure!(
-            rtx.requests.iter().all(|&bytes| bytes > 0),
+            names.len() > 1 && names.contains("output"),
             "missing FITQ workspace request"
         );
         // Independent manifest inventory used by the executable planner for EP1.
@@ -153,7 +160,7 @@ impl Routed {
         Ok(Self {
             spark: Rc::default(),
             prefixes,
-            requests: rtx.requests.map(|bytes| bytes as u64),
+            requests: rtx.requests,
         })
     }
 }
@@ -232,23 +239,26 @@ impl<'a> Profile<'a> {
             activation,
             cuteafd_core::memory_layout::MemoryKind::Experts,
         )?;
-        let requests = self.routed.requests;
-        let workspace = requests[0]
-            .checked_add(requests[1])
-            .ok_or(p::Refusal::Overflow("FITQ workspace"))?;
-        add_demand(
-            contract,
-            &Demand::new(
-                rank as u8,
-                Category::Workspace,
-                "FITQ RTX workspace",
-                workspace,
-                Basis::Exact,
-            ),
-            &requests,
-            format!("glmf.fitq2.workspace.{rank}"),
-            activation.clone(),
-        )?;
+        let mut workspace = 0u64;
+        for (name, bytes) in &self.routed.requests {
+            let bytes = *bytes as u64;
+            workspace = workspace
+                .checked_add(bytes)
+                .ok_or(p::Refusal::Overflow("FITQ workspace"))?;
+            add_demand(
+                contract,
+                &Demand::new(
+                    rank as u8,
+                    Category::Workspace,
+                    "FITQ RTX workspace",
+                    bytes,
+                    Basis::Exact,
+                ),
+                &[bytes],
+                format!("glmf.fitq2.workspace.{rank}.{name}"),
+                activation.clone(),
+            )?;
+        }
         workspace
             .checked_add(layout.bytes() as u64)
             .ok_or(p::Refusal::Overflow("FITQ RTX budget"))
@@ -389,7 +399,16 @@ fn admit_target<'a>(
             input.decode_rows,
         ))?,
         policy: rtx.policy,
-        requests: rtx.requests,
+        requests: rtx.requests.iter().try_fold(
+            [0usize; 2],
+            |mut totals, (name, bytes)| -> Result<_> {
+                let slot = usize::from(name == "output");
+                totals[slot] = totals[slot]
+                    .checked_add(*bytes)
+                    .context("FITQ workspace overflow")?;
+                Ok(totals)
+            },
+        )?,
     };
     // Preserve typed geometry errors before checking the worker inventory.
     ensure!(
@@ -465,7 +484,7 @@ mod tests {
             Rtx {
                 devices: &[0],
                 policy: Policy::Exact,
-                requests: [1, 1],
+                requests: vec![("scratch".into(), 1), ("output".into(), 1)],
             },
             process,
         )
@@ -496,7 +515,7 @@ mod tests {
             Rtx {
                 devices: &[1, 1],
                 policy: Policy::Exact,
-                requests: [3 << 20, 2 << 20],
+                requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
             },
         )
         .err()
@@ -520,7 +539,7 @@ mod tests {
             Rtx {
                 devices: &[0, 1],
                 policy: Policy::Exact,
-                requests: [256, 256],
+                requests: vec![("scratch".into(), 256), ("output".into(), 256)],
             },
         )
         .err()
@@ -580,7 +599,7 @@ mod tests {
                 Rtx {
                     devices: &[1, 0],
                     policy: Policy::Exact,
-                    requests: [0; 2],
+                    requests: vec![],
                 },
                 process,
             )?;
@@ -664,7 +683,10 @@ mod tests {
                 Rtx {
                     devices,
                     policy,
-                    requests,
+                    requests: vec![
+                        ("scratch".into(), requests[0]),
+                        ("output".into(), requests[1]),
+                    ],
                 },
                 process,
             )?;
@@ -784,30 +806,24 @@ mod tests {
                     .iter()
                     .filter(|a| a.location == location && a.group == "FITQ RTX workspace")
                     .collect::<Vec<_>>();
-                assert_eq!(workspace.len(), 1);
-                assert_eq!(workspace[0].bytes, requests.iter().sum::<usize>() as u64);
-                assert!(
-                    !facts
-                        .resident_weights
-                        .iter()
-                        .any(|w| w.id == workspace[0].id)
-                );
-                assert_eq!(
-                    facts
-                        .allocation_granularity
-                        .iter()
-                        .flat_map(|tail| &tail.backings)
-                        .filter(|b| b.backing == workspace[0].id)
-                        .flat_map(|b| b.requests.iter().copied())
-                        .collect::<Vec<_>>(),
-                    requests.map(|bytes| bytes as u64)
-                );
+                assert_eq!(workspace.len(), 2);
+                for (name, bytes) in ["scratch", "output"].into_iter().zip(requests) {
+                    let id = format!("glmf.fitq2.workspace.{rank}.{name}");
+                    assert_eq!(
+                        workspace.iter().find(|a| a.id == id).unwrap().bytes,
+                        bytes as u64
+                    );
+                    assert!(!facts.resident_weights.iter().any(|w| w.id == id));
+                }
                 let peak = if ranks == 1 {
                     admitted.placement.expert_ranges[rank].peak_bytes
                 } else {
                     admitted.placement.tp2.as_ref().unwrap().peak_bytes[rank]
                 };
-                assert_eq!(peak, weights[0].bytes + workspace[0].bytes);
+                assert_eq!(
+                    peak,
+                    weights[0].bytes + requests.iter().sum::<usize>() as u64
+                );
                 let layout = plan.layout();
                 let roots = facts
                     .allocations

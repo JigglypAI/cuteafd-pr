@@ -1,5 +1,6 @@
 //! Mount a placed native dense shard independently of serving qualification.
 use super::head::GlmfHead;
+mod routed;
 use crate::shared::{
     dense_trellis::CoreWeights,
     fitq2_staging::{
@@ -13,6 +14,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{DenseRank, layer_leaf};
+pub use routed::load_routed;
 use std::collections::BTreeMap;
 
 use cuteafd_loader_glm5_flash::placement::families::glm5_flash::{
@@ -69,17 +71,12 @@ fn rtx_requests(
     input: &GlmfInputs<'_>,
     package: &std::path::Path,
     policy: Policy,
-) -> Result<[usize; 2]> {
+) -> Result<Vec<(String, usize)>> {
     let rows = cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(
         input.prefill_rows,
         input.decode_rows,
     );
-    crate::shared::experts::rtx::exl3::glmf_fitq2::workspace_requests(
-        package,
-        input.gpus.len(),
-        usize::try_from(rows)?,
-        policy,
-    )
+    Ok(routed::requests(package, input.gpus.len(), usize::try_from(rows)?, policy)?.owners)
 }
 
 /// Validate one explicit RTX prefix plus Spark TP suffix. Supply an RTX package
@@ -182,7 +179,7 @@ fn solve_split<'a>(
             rtx_package.is_none(),
             "unexpected RTX package without local expert layers"
         );
-        [0; 2]
+        vec![]
     } else {
         rtx_requests(&input, rtx_package.context("missing RTX package")?, policy)?
     };
