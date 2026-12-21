@@ -3628,6 +3628,7 @@ pub(super) mod tests {
                 code1,
             )],
             None,
+            None,
         )?;
         let gpu0 = RuntimeSample {
             device: 0,
@@ -3778,6 +3779,7 @@ pub(super) mod tests {
                 code1,
             )],
             Some(&spark_samples),
+            None,
         )?;
         let bound_sessions = [0x6101u64, 0x6102u64];
         let witnesses: Vec<PreweightRankWitness> = (0..2usize)
