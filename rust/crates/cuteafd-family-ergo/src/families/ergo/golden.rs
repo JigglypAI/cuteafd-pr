@@ -322,7 +322,11 @@ fn open_reference(golden_dir: &Path, window: Option<&str>, vocab: usize) -> Resu
     }
 }
 
-fn check_headers_only(args: &GoldenArgs, kv: ErgoKvFormats) -> Result<()> {
+fn check_headers_only(
+    args: &GoldenArgs,
+    kv: ErgoKvFormats,
+    target_prefill: Option<mul1_prefill::Precision>,
+) -> Result<()> {
     let physical = args.devices();
     let gpus = physical.len();
     ensure!(
@@ -390,11 +394,18 @@ fn check_headers_only(args: &GoldenArgs, kv: ErgoKvFormats) -> Result<()> {
         )?;
         total_arena_bytes += arena.bytes();
     }
-    let ref_note = match &args.golden {
-        Some(dir) => match open_reference(dir, args.window.as_deref(), cfg.vocab_size)? {
-            ReferenceSource::Published { windows, .. } => format!("published_windows={}", windows.len()),
-            ReferenceSource::Raw { tokens, .. } => format!("raw_tokens={}", tokens.len()),
-        },
+    let source = args.golden.as_ref()
+        .map(|dir| open_reference(dir, args.window.as_deref(), cfg.vocab_size))
+        .transpose()?;
+    if let Some(precision) = target_prefill {
+        check_mul1_reference(
+            precision, view.mode(), prefill,
+            source.as_ref().context("Ergo MUL1 qualification requires --golden")?,
+        )?;
+    }
+    let ref_note = match source {
+        Some(ReferenceSource::Published { windows, .. }) => format!("published_windows={}", windows.len()),
+        Some(ReferenceSource::Raw { tokens, .. }) => format!("raw_tokens={}", tokens.len()),
         None => "reference=none".into(),
     };
     println!(
@@ -1057,11 +1068,28 @@ fn check_qualification_units(
     anyhow::bail!("Ergo MUL1 {precision:?} qualification requires a prefill unit of at least {min_rows} rows")
 }
 
+fn check_mul1_reference(
+    precision: mul1_prefill::Precision,
+    mode: CoreView,
+    prefill: PrefillPlan,
+    source: &ReferenceSource,
+) -> Result<()> {
+    ensure!(matches!(mode, CoreView::K6Compact | CoreView::K8Compact),
+        "Ergo MUL1 qualification requires k6-compact or k8-compact");
+    match source {
+        ReferenceSource::Published { windows, .. } =>
+            check_qualification_units(precision, prefill, windows.iter().map(|w| w.tokens.len()))?,
+        ReferenceSource::Raw { tokens, .. } =>
+            check_qualification_units(precision, prefill, [tokens.len()])?,
+    }
+    Ok(())
+}
+
 fn run_blocking(args: GoldenArgs) -> Result<()> {
     args.validate_draft_modes()?;
     let target_prefill = mul1_prefill::qualification_precision()?;
     if target_prefill.is_some() {
-        ensure!(!args.check_headers && args.split_device.is_none() && !args.decode
+        ensure!(args.split_device.is_none() && !args.decode
             && args.resume_at.is_empty() && args.draft.is_none(),
             "Ergo MUL1 qualification requires a TP1 prefill golden without a drafter");
     }
@@ -1070,7 +1098,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         target_prefill.is_some(),
     )?;
     if args.check_headers {
-        return check_headers_only(&args, kv);
+        return check_headers_only(&args, kv, target_prefill);
     }
     let physical = args.devices();
     let gpus = physical.len();
@@ -1112,14 +1140,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
     let (max_sequences, prefix) = golden_prefix_setup(!args.resume_at.is_empty());
 
     if let Some(precision) = target_prefill {
-        ensure!(matches!(view.mode(), CoreView::K6Compact | CoreView::K8Compact),
-            "Ergo MUL1 qualification requires k6-compact or k8-compact");
-        match &source {
-            ReferenceSource::Published { windows, .. } =>
-                check_qualification_units(precision, prefill, windows.iter().map(|w| w.tokens.len()))?,
-            ReferenceSource::Raw { tokens, .. } =>
-                check_qualification_units(precision, prefill, [tokens.len()])?,
-        }
+        check_mul1_reference(precision, view.mode(), prefill, &source)?;
         eprintln!("ergo-golden: qualifying TP1 MUL1 {precision:?} prefill");
     }
     let bms_golden = args.bms_package(&input, kv)?;
@@ -1333,13 +1354,15 @@ mod tests {
             let mut args = args;
             args.gqa_kv_cache = "i4m".parse()?;
             let kv = args.runtime_formats(true, false)?;
-            let err = check_headers_only(&args, kv).unwrap_err();
+            let err = check_headers_only(&args, kv, None).unwrap_err();
             assert!(err.to_string().contains("complete SM120 WIP coordinator package")
                 || err.to_string().contains("incomplete Ergo BMS WIP inventory"), "{err}");
             args.manifest = dir.path().join("absent.json");
-            assert!(check_headers_only(&args, kv).is_err());
+            assert!(check_headers_only(&args, kv, None).is_err());
             args.gqa_kv_cache = "i8".parse()?;
             args.manifest = manifest;
+            let err = check_headers_only(&args, args.runtime_formats(false, true)?, Some(mul1_prefill::Precision::A8)).unwrap_err();
+            assert!(err.to_string().contains("Ergo MUL1 qualification requires --golden"), "{err}");
             run_blocking(args)?;
         }
         Ok(())
