@@ -276,7 +276,11 @@ impl Requests<'_> {
     fn mtp(&mut self, cfg: &Qwen4Config, fp8: bool) -> Result<WeightArenaLayout> {
         ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
         self.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, fp8)?;
-        for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
+        for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding"] {
+            self.one(format!("mtp.{name}.weight"), false)?;
+        }
+        for name in ["fc_hidden", "fc_embedding"] {
+            if self.split(&format!("mtp.{name}"))? { continue; }
             self.one(format!("mtp.{name}.weight"), false)?;
         }
         self.hc("mtp.hyper_connection_mixer", false)?;
@@ -316,6 +320,7 @@ impl CoordinatorArenaPlan {
             layers.push(req.tensors);
         }
         let mtp = if mtp {
+            let core = super::core::compact_mtp_projections(cfg, checkpoint, &core)?;
             let mut req = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
             Some(req.mtp(cfg, selected.fp8_projections)?)
         } else { None };
@@ -372,6 +377,7 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
         }
     }
     if mtp {
+        let core = super::core::compact_mtp_projections(cfg, checkpoint, &core)?;
         let mut requests = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
         out.push((0, requests.mtp(cfg, selected.fp8_projections)?));
     }
