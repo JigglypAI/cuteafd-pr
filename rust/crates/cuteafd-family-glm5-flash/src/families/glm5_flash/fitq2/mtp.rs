@@ -1,6 +1,7 @@
 //! The single-rank FITQ2 NextN input step. The caller supplies aligned
 //! next-token embeddings and target hidden rows, both BF16.
 pub mod kv;
+mod router;
 use super::super::GlmNextConfig;
 use super::{Allocation, DenseWeights};
 use crate::shared::{
@@ -39,6 +40,8 @@ struct InputWeights<'w, 'a> {
     uv: &'w Allocation<'a>,
     o: &'w CoreWeights<'a>,
     post_norm: &'w Allocation<'a>,
+    gate: &'w Allocation<'a>,
+    bias: &'w Allocation<'a>,
     shared: [&'w CoreWeights<'a>; 3],
 }
 
@@ -85,19 +88,20 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             }
             _ => anyhow::bail!("missing or ambiguous GLM Flash MTP eh_proj"),
         };
-        let bf16 = |name: &str, width: usize| -> Result<_> {
+        let exact = |name: &str, width: usize, bytes: usize| -> Result<_> {
             let weight = weights
                 .exact
                 .get(&format!("{root}.{name}"))
                 .with_context(|| format!("missing MTP {name}"))?;
             ensure!(
-                width.checked_mul(2) == Some(weight.buffer.bytes)
+                width.checked_mul(bytes) == Some(weight.buffer.bytes)
                     && weight.device.id == device.id
                     && std::ptr::eq(weight.device.library, device.library),
                 "invalid MTP {name}"
             );
             Ok(weight)
         };
+        let bf16 = |name: &str, width| exact(name, width, 2);
         let core = |name: &str, width: usize, inputs: usize| -> Result<_> {
             let w = weights
                 .layers
@@ -129,6 +133,13 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             .context("invalid MTP values width")?;
         Ok((
             Self {
+                gate: bf16(
+                    "mlp.gate.weight",
+                    cfg.experts
+                        .checked_mul(cfg.hidden)
+                        .context("MTP router width overflow")?,
+                )?,
+                bias: exact("mlp.gate.e_score_correction_bias", cfg.experts, 4)?,
                 post_norm: bf16("post_attention_layernorm.weight", cfg.hidden)?,
                 shared: [
                     core(
@@ -652,6 +663,18 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
         ));
         merged.merge(&scratch(w)?)?;
     }
+    for (tensor, leaf) in [
+        (input.gate, "weight"),
+        (input.bias, "e_score_correction_bias"),
+    ] {
+        assert!(std::ptr::eq(
+            tensor,
+            &weights.exact[&format!("model.language_model.layers.{}.mlp.gate.{leaf}", cfg.layers)]
+        ));
+    }
+    let mut wrong = cfg.clone();
+    wrong.experts += 1;
+    assert!(InputWeights::new(weights, &wrong).is_err());
     let mut wrong = cfg.clone();
     wrong.moe_intermediate *= 2;
     assert!(InputWeights::new(weights, &wrong).is_err());

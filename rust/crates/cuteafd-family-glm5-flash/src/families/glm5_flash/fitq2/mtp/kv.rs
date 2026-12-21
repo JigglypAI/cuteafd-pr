@@ -1,5 +1,6 @@
 //! Single-rank NoPE draft records. The target's slot and record arenas are never borrowed.
 use super::super::super::engine::{DECODE_ROWS, SPARSE_TOPK};
+use super::router::Router;
 use super::*;
 use crate::shared::memory::weight_arena::DeviceArena;
 use cuteafd_core::PhysicalKvLayout;
@@ -303,6 +304,7 @@ pub struct MlaProjection<'w, 'a> {
     absorb: Program<'a>,
     values: Program<'a>,
     shared: SharedFfn<'a>,
+    router: Router<'a>,
     reader: Program<'a>,
     plan: AttentionReductionPlan,
     storage: Storage,
@@ -419,12 +421,15 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
                 .context("missing MTP SwiGLU scratch")?,
         )?;
         let layout = SharedLayout::new(rows, inter, packed)?;
+        let router = Router::load(device, programs, cfg, rows)?;
         let storage = Storage::plan(
             cfg,
             capacity,
             rows,
             scratch,
-            usize::try_from(reduction)?.max(layout.bytes),
+            usize::try_from(reduction)?
+                .max(layout.bytes)
+                .max(router.bytes),
         )?;
         let shared = SharedFfn {
             layout,
@@ -456,6 +461,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             absorb,
             values,
             shared,
+            router,
             input,
             writer,
             storage,
@@ -501,6 +507,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             absorb: self.absorb,
             values: self.values,
             shared: self.shared,
+            router: self.router,
             input,
             writer: self.writer,
             buffers,
@@ -515,12 +522,13 @@ pub struct MlaLane<'s, 'w, 'a> {
     absorb: Program<'a>,
     values: Program<'a>,
     shared: SharedFfn<'a>,
+    router: Router<'a>,
     reader: Program<'a>,
     plan: AttentionReductionPlan,
     buffers: Buffers<'a>,
 }
 
-/// Active BF16 [rows, hidden] planes for the routed branch and final combine.
+/// Active views for the mounted MTP expert bank and final combine.
 pub struct WrittenRows {
     /// Envelope plus attention delta.
     pub residual: Buffer,
@@ -528,6 +536,11 @@ pub struct WrittenRows {
     pub normalized: Buffer,
     /// Shared expert output before any routed contribution or residual add.
     pub shared: Buffer,
+    /// FP8 K32 rows with inline UE8M0 scales.
+    pub wire: Buffer,
+    /// Expert IDs and scaled sigmoid weights, each `[rows, topk]`.
+    pub route_ids: Buffer,
+    pub route_weights: Buffer,
 }
 
 impl MlaLane<'_, '_, '_> {
@@ -701,7 +714,15 @@ impl MlaLane<'_, '_, '_> {
                 shared,
                 stream.raw,
             )?;
+            // The quantizer's unused MMA scale pointer borrows the retired
+            // absorbed query. No new suffix is published on a routing error.
+            let [wire, route_ids, route_weights] =
+                self.router
+                    .launch(stream, w, rows, normalized, b.scratch.buffer, query)?;
             Ok(WrittenRows {
+                wire,
+                route_ids,
+                route_weights,
                 residual,
                 normalized,
                 shared,
@@ -753,6 +774,7 @@ pub(super) fn check_storage(device: Device<'_>, cfg: &GlmNextConfig) -> Result<(
             .max(layout.bytes)
             .max(3 * cfg.heads * cfg.qk_nope_dim.max(cfg.v_head_dim) * 2)
     );
+    router::check_views(b.scratch.buffer, &cfg)?;
     let views = layout.views(b.scratch.buffer)?;
     assert_eq!(views.map(|v| v.bytes), [plane, plane, plane, 2 * plane]);
     for pair in views.windows(2) {
