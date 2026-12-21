@@ -130,6 +130,8 @@ pub(super) fn prepare(
             let range = placement.expert_ranges[0];
             (RtxShard::Whole, range.first, range.layers, range.peak_bytes)
         };
+        // Counts index routed layers. Dense MLPs may separate their absolute
+        // IDs, which the RTX lane looks up with resident_index.
         ensure!(
             first == layers[0] && count == layers.len(),
             "FITQ expert range changed"

@@ -1,4 +1,4 @@
-//! Native expert geometry, two routed layers and sparse extents only. No weight reads.
+//! Native expert geometry, two routed layers and sparse checkpoint files.
 use super::*;
 use cuteafd_loader_glm5_flash::{
     families::glm5_flash::GlmNextConfig, placement::families::glm5_flash::fixture::inputs,
@@ -9,6 +9,10 @@ use serde_json::json;
 use std::path::Path;
 
 fn checkpoint(dir: &Path) -> Result<()> {
+    checkpoint_with_routed(dir, [43, 44])
+}
+
+fn checkpoint_with_routed(dir: &Path, routed: [i64; 2]) -> Result<()> {
     let mut linears = vec![FixtureLinearSpec {
         record_name: "lm_head.weight".into(),
         layer: -1,
@@ -18,7 +22,7 @@ fn checkpoint(dir: &Path) -> Result<()> {
         sign_in: "hidden".into(),
         shard: 0,
     }];
-    for layer in 43..45 {
+    for layer in routed {
         for expert in 0..288 {
             for (leaf, shape, sign) in [
                 ("gate_proj", [2048, 4096], "hidden"),
@@ -106,9 +110,13 @@ fn checkpoint(dir: &Path) -> Result<()> {
     let generated: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     let mut attention = vec!["linear_attention"; 44];
     attention.push("deepseek_sparse_attention");
+    let mut mlp = vec!["dense"; 45];
+    for layer in routed {
+        mlp[layer as usize] = "sparse";
+    }
     let config = json!({
         "model_type":"glm5_next","quantization_config":generated["quantization_config"],
-        "num_hidden_layers":45,"first_k_dense_replace":43,"layer_types":attention,
+        "num_hidden_layers":45,"mlp_layer_types":mlp,"layer_types":attention,
         "hidden_size":4096,"vocab_size":8192,"intermediate_size":2048,"n_routed_experts":288,
         "num_experts_per_tok":8,"moe_intermediate_size":2048,"swiglu_limit":10.0,
         "hc_mult":4,"mla_use_nope":true,"num_attention_heads":2,"q_lora_rank":256,
@@ -532,5 +540,137 @@ fn glmf_fitq2_auto_selects_only_the_admitted_prefix_and_suffix() -> Result<()> {
             .any(|a| matches!(a.location.device, p::Device::Spark(_))
                 || a.group == "Spark endpoint rings")
     );
+    Ok(())
+}
+
+#[test]
+fn glmf_fitq2_routed_lane_receipts() -> Result<()> {
+    use crate::shared::experts::rtx::{RtxExpertLayer, exl3::fitq2::fixture::write_rtx_package};
+    use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    use sha2::{Digest, Sha256};
+
+    // The native process geometry is global. Keep this CPU fixture isolated.
+    const CHILD: &str = "CUTEAFD_GLMF_FITQ2_RECEIPTS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "families::glm5_flash::fitq2::admission_tests::glmf_fitq2_routed_lane_receipts",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        ensure!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "GLM Flash receipt fixture: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let geometry = ExpertGeometry::GLM5_FLASH;
+    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.extent_only(&library)?;
+    fixture.strict_device_free(&library, true)?;
+    let devices = [1, 0].map(|id| Device {
+        library: &library,
+        id,
+    });
+    for device in devices {
+        fixture.configure_memory(&library, device.id, 8 << 30)?;
+    }
+    let dir = tempfile::tempdir_in(fixture.directory())?;
+    checkpoint_with_routed(dir.path(), [42, 44])?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let package = tempfile::tempdir_in(fixture.directory())?;
+    write_rtx_package(
+        package.path(),
+        geometry,
+        2,
+        FITQ_FQ_TIERS,
+        ExpertTileOrder::InputMajor,
+        [12, 0],
+        "fp32",
+        false,
+    )?;
+    // Each capacity has its own CPU module with a fixed ABI. Only device
+    // extents are retained. No kernel runs or installed exports are used.
+    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../third_party/sparkinfer.lock.json"
+    )))?;
+    let mut modules = Vec::new();
+    for capacity in Exl3RowPolicy::for_geometry(geometry).capacities(128)? {
+        let path = package.path().join(format!("m{capacity}"));
+        let manifest = path.join("v41_exl3.json");
+        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        let lut = [0u8; 4096];
+        std::fs::write(path.join("trellis_lut.bin"), lut)?;
+        doc["trellis_lut"]["sha256"] = format!("{:x}", Sha256::digest(lut)).into();
+        doc["sparkinfer_revision"] = lock["revision"].clone();
+        doc["direct"] = true.into();
+        std::fs::write(manifest, serde_json::to_vec(&doc)?)?;
+        let module = Fixture::build_for_tests()?;
+        let handle = module.load()?;
+        module.configure_exl3(
+            &handle,
+            &[
+                2,
+                geometry.hidden,
+                geometry.intermediate / 2,
+                geometry.experts,
+                capacity,
+                geometry.topk,
+                2,
+                1,
+                1,
+                2,
+                1,
+                FITQ_FQ_TIERS[0] as u32,
+                FITQ_FQ_TIERS[1] as u32,
+                0,
+                0,
+                4,
+            ],
+        )?;
+        std::os::unix::fs::symlink(module.module_path(), path.join("libcuteafd_exl3.so"))?;
+        modules.push(handle);
+    }
+    let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+    input.spark_ranks = 0;
+    input.prefill_lanes = 1;
+    input.prefill_rows = 128;
+    input.drafter_bytes = 0;
+    input.drafter_weights.0 = 0;
+    input.expert_workspace = 0;
+    input.tp2_workspace = [0; 2];
+    let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+    let (admitted, _) = admit_local(
+        &view,
+        input,
+        188,
+        &[1, 0],
+        package.path(),
+        Policy::Exact,
+        process,
+    )?;
+    assert_eq!(admitted.working.rtx_layers, [42, 44]);
+    // The production mount must reconcile every non-view allocation with
+    // the named ledger, including one rank arena shared by both layers.
+    let lanes = load_routed(&view, &admitted, &devices, package.path())?;
+    assert_eq!(lanes.len(), 2);
+    for (device, lane) in devices.iter().zip(&lanes) {
+        assert_eq!(lane.device(), device.id);
+        assert_eq!(lane.layers(), [42, 44]);
+    }
+    drop(lanes);
+    assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
     Ok(())
 }
