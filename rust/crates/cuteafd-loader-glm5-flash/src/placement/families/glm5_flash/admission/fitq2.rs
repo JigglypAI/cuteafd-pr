@@ -358,7 +358,7 @@ pub fn admit_rtx<'a>(
 
 /// Admit a local RTX target and a whole, separately mounted native prediction
 /// layer on the vocabulary-head rank. This plans weights and load staging only.
-/// The returned draft mounts after the target readers retire. Execution scratch
+/// load_local_with_mtp retires target readers before DraftLoad. Execution scratch
 /// and draft KV still require a serving executor before launch can be enabled.
 pub fn admit_rtx_with_mtp<'a>(
     view: &'a CheckpointView,

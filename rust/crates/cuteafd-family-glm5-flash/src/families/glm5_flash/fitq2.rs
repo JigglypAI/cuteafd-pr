@@ -250,10 +250,88 @@ pub struct DenseWeights<'a> {
     pub stats: StagingStats,
 }
 
-pub fn load_dense<'a>(
+/// Weight-only mount. The target lanes retain their execution workspace. The
+/// native MTP bank has no executor, KV or execution scratch in this path.
+pub struct LocalMtpMount<'a> {
+    pub admitted: AdmittedGlmf,
+    pub routed: Vec<crate::shared::experts::rtx::exl3::Exl3Tp2<'a>>,
+    pub target: Vec<DenseWeights<'a>>,
+    pub draft: DenseWeights<'a>,
+}
+
+/// Keep the admission and mount together so neither the draft plan nor its
+/// allocation can escape ahead of the target readers.
+pub fn load_local_with_mtp<'a>(
+    view: &CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    devices: &[Device<'a>],
+    package: &std::path::Path,
+    policy: Policy,
+    process: ProcessOwners,
+) -> Result<LocalMtpMount<'a>> {
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
+    validate_geometry(&input)?;
+    let requests = rtx_requests(&input, package, policy)?;
+    let ordinals = devices.iter().map(|d| d.id).collect::<Vec<_>>();
+    let (admitted, plans, draft) = admit_rtx_with_mtp(
+        view,
+        input,
+        sms,
+        Rtx {
+            devices: &ordinals,
+            policy,
+            requests,
+        },
+        process,
+    )?;
+    ensure!(
+        admitted.solved.decisions.draft_home == Some(0),
+        "expected local MTP on rank zero"
+    );
+    let routed = load_routed(view, &admitted, devices, package)?;
+    let (target, draft) = mount_dense_with_mtp(devices, &plans, &draft)?;
+    Ok(LocalMtpMount {
+        admitted,
+        routed,
+        target,
+        draft,
+    })
+}
+
+fn mount_dense_with_mtp<'a>(
+    devices: &[Device<'a>],
+    plans: &[DenseRank<'_>],
+    draft: &DenseRank<'_>,
+) -> Result<(Vec<DenseWeights<'a>>, DenseWeights<'a>)> {
+    use cuteafd_core::memory_layout::ArenaTag;
+    ensure!(
+        !devices.is_empty() && devices.len() == plans.len(),
+        "missing target rank"
+    );
+    let mut target = Vec::with_capacity(devices.len());
+    for (&device, plan) in devices.iter().zip(plans) {
+        let arena = DeviceWeightArena::new(
+            device,
+            plan.layout().clone(),
+            ArenaTag::weights("glmf/target"),
+        )?;
+        target.push(load_dense(plan, device, &arena)?);
+    }
+    // Only Rc-backed views escape load_dense. The last reader and its pinned
+    // MLA window have gone away before the DraftLoad allocation.
+    let arena = DeviceWeightArena::new(
+        devices[0],
+        draft.layout().clone(),
+        ArenaTag::drafter_weights("glmf/draft"),
+    )?;
+    Ok((target, load_dense(draft, devices[0], &arena)?))
+}
+
+fn load_dense<'a>(
     plan: &DenseRank<'_>,
     device: Device<'a>,
-    arena: &'a DeviceWeightArena<'a>,
+    arena: &DeviceWeightArena<'a>,
 ) -> Result<DenseWeights<'a>> {
     ensure!(
         arena.layout() == plan.layout(),
@@ -457,12 +535,8 @@ mod tests {
             let bank = plan.mtp_routed().unwrap();
             assert_eq!(bank.projections.len(), 6);
             assert_eq!(bank.tiers.len(), 2);
-            let arena = DeviceWeightArena::new(
-                device,
-                plan.layout().clone(),
-                crate::shared::memory::TEST_ARENA,
-            )?;
-            let weights = load_dense(&plan, device, &arena)?;
+            let (mounted, weights) = mount_dense_with_mtp(&[device], &[backbone], &plan)?;
+            assert!(mounted[0].head.is_some());
             assert!(weights.head.is_none());
             assert_eq!(weights.layers.len(), 1);
             assert_eq!(weights.layers[&2].len(), 8);
