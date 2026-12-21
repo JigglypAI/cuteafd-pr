@@ -30,6 +30,8 @@ struct InputWeights<'w, 'a> {
     hidden: usize,
     norms: [&'w Allocation<'a>; 2],
     eps: f32,
+    input_norm: &'w Allocation<'a>,
+    mla: [&'w CoreWeights<'a>; 2],
 }
 
 impl<'w, 'a> InputWeights<'w, 'a> {
@@ -88,8 +90,33 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             );
             Ok(weight)
         };
+        let core = |name: &str, width: usize| -> Result<_> {
+            let w = weights
+                .layers
+                .get(&cfg.layers)
+                .and_then(|layer| layer.get(name))
+                .with_context(|| format!("missing MTP {name}"))?;
+            ensure!(
+                width > 0
+                    && w.shape == [width, cfg.hidden]
+                    && w.side == TrellisSide::Output
+                    && w.bits == FITQ_Q4K6
+                    && w.codebook == Exl3Codebook::FitqF32
+                    && [&w.payload, &w.suh, &w.svh]
+                        .iter()
+                        .all(|a| a.device.id == device.id
+                            && std::ptr::eq(a.device.library, device.library)),
+                "expected whole fq6 GLM Flash MTP {name}"
+            );
+            Ok(w)
+        };
         Ok((
             Self {
+                input_norm: norm("input_layernorm")?,
+                mla: [
+                    core("self_attn.q_a_proj", cfg.q_lora_rank)?,
+                    core("self_attn.kv_a_proj_with_mqa", cfg.kv_lora_rank)?,
+                ],
                 hidden: cfg.hidden,
                 norms: [norm("enorm")?, norm("hnorm")?],
                 eps: cfg.rms_norm_eps as f32,
@@ -133,7 +160,8 @@ const OWNER: &str = "glmf/draft/mtp/input";
 struct InputWorkspace {
     layout: WeightArenaLayout,
     residual: usize,
-    scratch: Option<usize>,
+    joined: usize,
+    scratch: usize,
 }
 
 struct Planes<'a> {
@@ -141,29 +169,68 @@ struct Planes<'a> {
     residual: Allocation<'a>,
 }
 
-impl InputWorkspace {
-    fn plan(hidden: usize, rows: usize, projection: Option<&ProjectionLayout>) -> Result<Self> {
-        let residual = hidden
-            .checked_mul(rows)
-            .and_then(|n| n.checked_mul(size_of::<u16>()))
-            .context("MTP residual size overflow")?;
-        let joined = residual.checked_mul(2).context("MTP join size overflow")?;
-        let mut views = vec![("joined".into(), joined), ("residual".into(), residual)];
-        let scratch = if let Some(layout) = projection {
-            ensure!(layout.rows == rows, "MTP scratch capacity differs");
-            let bytes = ProjectionScratchLayout {
-                rows,
-                extents: layout.extents.clone(),
-            }
-            .packed_bytes()?;
-            views.push(("eh_proj".into(), bytes));
-            Some(bytes)
-        } else {
-            None
+/// Active BF16 rows before the MLA rank normalization and KV writer.
+pub struct MlaInputs {
+    pub residual: Buffer,
+    pub q_a: Buffer,
+    pub kv_a: Buffer,
+}
+
+impl InputWeights<'_, '_> {
+    fn mla_sizes(&self, rows: usize) -> Result<[usize; 3]> {
+        let bytes = |width: usize| {
+            rows.checked_mul(width)
+                .and_then(|n| n.checked_mul(size_of::<u16>()))
+                .context("MTP plane size overflow")
         };
+        Ok([
+            bytes(self.hidden)?,
+            bytes(self.mla[0].shape[0])?,
+            bytes(self.mla[1].shape[0])?,
+        ])
+    }
+
+    fn mla_views(&self, rows: usize, joined: Buffer) -> Result<[Buffer; 3]> {
+        let [x, q, k] = self.mla_sizes(rows)?;
+        Ok([
+            view(joined, 0, x)?,
+            view(joined, x, q)?,
+            view(joined, x.checked_add(q).context("MTP offset overflow")?, k)?,
+        ])
+    }
+}
+
+impl InputWorkspace {
+    fn plan(
+        weights: &InputWeights<'_, '_>,
+        rows: usize,
+        projection: &ProjectionLayout,
+    ) -> Result<Self> {
+        let [residual, q, k] = weights.mla_sizes(rows)?;
+        // After eh_proj reads the join, reuse it for contiguous normalized
+        // rows and both rank projections. Keep the residual for the skip.
+        let joined = q
+            .checked_add(k)
+            .and_then(|n| residual.checked_add(n.max(residual)))
+            .context("MTP join size overflow")?;
+        ensure!(
+            rows > 0 && projection.rows == rows,
+            "MTP scratch capacity differs"
+        );
+        let scratch = ProjectionScratchLayout {
+            rows,
+            extents: projection.extents.clone(),
+        }
+        .packed_bytes()?;
+        let views = [
+            ("joined".into(), joined),
+            ("residual".into(), residual),
+            ("trellis".into(), scratch),
+        ];
         Ok(Self {
             layout: WeightArenaLayout::new(OWNER, views)?,
             residual,
+            joined,
             scratch,
         })
     }
@@ -172,7 +239,7 @@ impl InputWorkspace {
         self,
         device: Device<'a>,
         admitted_bytes: usize,
-    ) -> Result<(Planes<'a>, Option<Allocation<'a>>)> {
+    ) -> Result<(Planes<'a>, Allocation<'a>)> {
         ensure!(
             self.layout.bytes() == admitted_bytes,
             "MTP input workspace admission mismatch"
@@ -186,15 +253,10 @@ impl InputWorkspace {
         })?;
         // All views retain the single charged backing, including packed scratch.
         let planes = Planes {
-            joined: arena.view("joined", 2 * self.residual)?,
+            joined: arena.view("joined", self.joined)?,
             residual: arena.view("residual", self.residual)?,
         };
-        Ok((
-            planes,
-            self.scratch
-                .map(|bytes| arena.view("eh_proj", bytes))
-                .transpose()?,
-        ))
+        Ok((planes, arena.view("trellis", self.scratch)?))
     }
 }
 
@@ -204,7 +266,9 @@ pub struct InputProjection<'w, 'a> {
     weights: InputWeights<'w, 'a>,
     rows: usize,
     workspace: InputWorkspace,
-    eh: Eh<'w, 'a, (Projection<'a>, ProjectionLayout)>,
+    eh: Eh<'w, 'a, Projection<'a>>,
+    mla: [Projection<'a>; 2],
+    layout: ProjectionLayout,
 }
 
 impl<'w, 'a> InputProjection<'w, 'a> {
@@ -221,6 +285,20 @@ impl<'w, 'a> InputProjection<'w, 'a> {
             std::ptr::eq(device.library, programs.library()),
             "MTP program library mismatch"
         );
+        let load = |w: &CoreWeights<'_>| {
+            device.run(|| {
+                Projection::load_geometry_bits_base_only(
+                    programs,
+                    w.shape[1],
+                    w.shape[0],
+                    1,
+                    w.width(),
+                    codebook(w),
+                    rows,
+                    TrellisDType::Bf16,
+                )
+            })
+        };
         let eh = match eh {
             Eh::Native(w, ()) => {
                 // The shared GLM Flash export uses ordered K16 accumulation and
@@ -230,35 +308,21 @@ impl<'w, 'a> InputProjection<'w, 'a> {
                     .run(|| Ok(DraftProjections::load_base_only(programs, &[shape], rows)?))?;
                 Eh::Native(w, projection)
             }
-            Eh::Fq6(w, ()) => {
-                let projection = device.run(|| {
-                    Projection::load_geometry_bits_base_only(
-                        programs,
-                        w.shape[1],
-                        w.shape[0],
-                        1,
-                        w.width(),
-                        codebook(w),
-                        rows,
-                        TrellisDType::Bf16,
-                    )
-                })?;
-                let layout = ProjectionLayout::new(&projection.program, rows)?;
-                Eh::Fq6(w, (projection, layout))
-            }
+            Eh::Fq6(w, ()) => Eh::Fq6(w, load(w)?),
         };
-        let workspace = InputWorkspace::plan(
-            weights.hidden,
-            rows,
-            match &eh {
-                Eh::Native(..) => None,
-                Eh::Fq6(_, (_, layout)) => Some(layout),
-            },
-        )?;
+        let mla = [load(weights.mla[0])?, load(weights.mla[1])?];
+        let mut layout = ProjectionLayout::new(&mla[0].program, rows)?;
+        layout.merge(&ProjectionLayout::new(&mla[1].program, rows)?)?;
+        if let Eh::Fq6(_, projection) = &eh {
+            layout.merge(&ProjectionLayout::new(&projection.program, rows)?)?;
+        }
+        let workspace = InputWorkspace::plan(&weights, rows, &layout)?;
         Ok(Self {
             weights,
             rows,
             eh,
+            mla,
+            layout,
             workspace,
         })
     }
@@ -272,19 +336,16 @@ impl<'w, 'a> InputProjection<'w, 'a> {
         let (planes, backing) = self
             .workspace
             .allocate(self.weights.norms[0].device, admitted_bytes)?;
-        let eh = match (self.eh, backing) {
-            (Eh::Native(w, projection), None) => Eh::Native(w, projection),
-            (Eh::Fq6(w, (projection, layout)), Some(backing)) => {
-                let scratch = layout.bind_packed(w.payload.device, backing)?;
-                Eh::Fq6(w, (projection, scratch))
-            }
-            _ => anyhow::bail!("MTP scratch backing differs from eh_proj format"),
-        };
+        let scratch = self
+            .layout
+            .bind_packed(self.weights.norms[0].device, backing)?;
         Ok(InputLane {
             planes,
             weights: self.weights,
             rows: self.rows,
-            eh,
+            eh: self.eh,
+            mla: self.mla,
+            scratch,
         })
     }
 }
@@ -293,12 +354,16 @@ pub struct InputLane<'w, 'a> {
     planes: Planes<'a>,
     weights: InputWeights<'w, 'a>,
     rows: usize,
-    eh: Eh<'w, 'a, (Projection<'a>, ProjectionScratch<'a>)>,
+    eh: Eh<'w, 'a, Projection<'a>>,
+    mla: [Projection<'a>; 2],
+    scratch: ProjectionScratch<'a>,
 }
 
 impl InputLane<'_, '_> {
     /// Enqueue on one serialized draft lane. Keep all storage live until
     /// stream completion, including on errors after partial submission.
+    /// The next launch overwrites the returned view. Consume or copy it
+    /// on this stream before reusing or dropping the lane.
     ///
     /// # Safety
     /// Supply live inputs disjoint from the lane's workspace and weights.
@@ -371,19 +436,76 @@ impl InputLane<'_, '_> {
                     }
                     Ok(())
                 }
-                Eh::Fq6(eh, (projection, scratch)) => {
-                    projection.local(rows, joined, eh, scratch, residual, stream.raw)
+                Eh::Fq6(eh, projection) => {
+                    projection.local(rows, joined, eh, &self.scratch, residual, stream.raw)
                 }
             }
         })?;
         // Only the active prefix is initialized. The next launch reuses it.
         view(residual, 0, rows * pitch)
     }
+
+    /// Run the NextN envelope and the non-mHC MLA input projections.
+    /// Consume or copy every returned view on this stream before lane reuse
+    /// or drop. The next launch overwrites them.
+    ///
+    /// # Safety
+    /// The input, ordering and lifetime requirements of [Self::launch] apply.
+    pub unsafe fn launch_mla_inputs(
+        &mut self,
+        stream: &Stream<'_>,
+        rows: usize,
+        embedding: Buffer,
+        target: Buffer,
+    ) -> Result<MlaInputs> {
+        // SAFETY: the caller supplies the same disjoint live inputs as launch.
+        let residual = unsafe { self.launch(stream, rows, embedding, target)? };
+        let w = &self.weights;
+        let [x, q_a, kv_a] = w.mla_views(rows, self.planes.joined.buffer)?;
+        let device = w.input_norm.device;
+        device.run(|| {
+            // SAFETY: eh_proj has consumed the join on this stream. The
+            // active normalized plane is disjoint from the residual.
+            unsafe {
+                device.library.glm_dflash_rmsnorm(
+                    residual.ptr,
+                    w.input_norm.buffer.ptr,
+                    x.ptr,
+                    rows,
+                    w.hidden,
+                    w.eps,
+                    stream.raw,
+                )?;
+            }
+            for ((program, weight), dst) in self.mla.iter().zip(w.mla).zip([q_a, kv_a]) {
+                program.local(rows, x, weight, &self.scratch, dst, stream.raw)?;
+            }
+            Ok(MlaInputs {
+                residual,
+                q_a,
+                kv_a,
+            })
+        })
+    }
 }
 
 #[cfg(test)]
 pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfig) -> Result<()> {
     let (input, eh) = InputWeights::new(weights, cfg)?;
+    let scratch = |w: &CoreWeights<'_>| -> Result<_> {
+        let s = ProjectionScratchLayout::for_exact_core(
+            w.shape[1],
+            w.shape[0],
+            3,
+            false,
+            codebook(w),
+            w.width(),
+        )?;
+        Ok(ProjectionLayout {
+            rows: s.rows,
+            extents: s.extents,
+        })
+    };
     let (payload, layout) = match eh {
         Eh::Native(w, ()) => {
             assert!(std::ptr::eq(
@@ -395,21 +517,7 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
         }
         Eh::Fq6(w, ()) => {
             assert!(std::ptr::eq(w, &weights.layers[&cfg.layers]["eh_proj"]));
-            let scratch = ProjectionScratchLayout::for_exact_core(
-                w.shape[1],
-                w.shape[0],
-                3,
-                false,
-                codebook(w),
-                w.width(),
-            )?;
-            (
-                w.payload.buffer,
-                Some(ProjectionLayout {
-                    rows: scratch.rows,
-                    extents: scratch.extents,
-                }),
-            )
+            (w.payload.buffer, Some(scratch(w)?))
         }
     };
     for (norm, name) in input.norms.into_iter().zip(["enorm", "hnorm"]) {
@@ -418,31 +526,64 @@ pub(super) fn check_mounted_input(weights: &DenseWeights<'_>, cfg: &GlmNextConfi
             &weights.exact[&format!("model.language_model.layers.{}.{name}.weight", cfg.layers)]
         ));
     }
+    assert!(std::ptr::eq(
+        input.input_norm,
+        &weights.exact[&format!(
+            "model.language_model.layers.{}.input_layernorm.weight",
+            cfg.layers
+        )]
+    ));
+    for (core, name) in input
+        .mla
+        .into_iter()
+        .zip(["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"])
+    {
+        assert!(std::ptr::eq(core, &weights.layers[&cfg.layers][name]));
+    }
     let row = cfg.hidden * size_of::<u16>();
-    let plan = || InputWorkspace::plan(cfg.hidden, 3, layout.as_ref());
+    let mut merged = scratch(input.mla[0])?;
+    merged.merge(&scratch(input.mla[1])?)?;
+    if let Some(layout) = layout {
+        merged.merge(&layout)?;
+    }
+    let plan = || InputWorkspace::plan(&input, 3, &merged);
     let workspace = plan()?;
     let bytes = workspace.layout.bytes();
     let device = input.norms[0].device;
     assert!(plan()?.allocate(device, bytes - 1).is_err());
-    assert!(InputWorkspace::plan(cfg.hidden, usize::MAX, None).is_err());
+    assert!(InputWorkspace::plan(&input, usize::MAX, &merged).is_err());
+    assert!(InputWorkspace::plan(&input, 2, &merged).is_err());
     let (planes, backing) = workspace.allocate(device, bytes)?;
     let joined = planes.joined.buffer;
     let residual = planes.residual.buffer;
-    assert_eq!(joined.bytes, 6 * row);
+    assert_eq!(
+        joined.bytes,
+        3 * (row + row.max(2 * (cfg.q_lora_rank + cfg.kv_lora_rank)))
+    );
     assert_eq!(residual.bytes, 3 * row);
     assert_eq!(joined.ptr as usize + joined.bytes, residual.ptr as usize);
-    match (layout, backing) {
-        (None, None) => assert_eq!(bytes, 9 * row),
-        (Some(layout), Some(backing)) => {
-            assert_eq!(
-                residual.ptr as usize + residual.bytes,
-                backing.buffer.ptr as usize
-            );
-            assert_eq!(bytes, 9 * row + backing.buffer.bytes);
-            layout.bind_packed(device, backing)?;
-        }
-        _ => panic!("scratch differs from mounted format"),
+    assert_eq!(
+        residual.ptr as usize + residual.bytes,
+        backing.buffer.ptr as usize
+    );
+    assert_eq!(bytes, joined.bytes + residual.bytes + backing.buffer.bytes);
+    merged.bind_packed(device, backing)?;
+    for rows in [1, 3] {
+        let [x, q, k] = input.mla_views(rows, joined)?;
+        assert_eq!(x.bytes, rows * row);
+        assert_eq!(q.bytes, rows * cfg.q_lora_rank * 2);
+        assert_eq!(k.bytes, rows * cfg.kv_lora_rank * 2);
+        assert_eq!(x.ptr as usize + x.bytes, q.ptr as usize);
+        assert_eq!(q.ptr as usize + q.bytes, k.ptr as usize);
+        assert!(
+            input
+                .mla_views(rows, view(joined, 0, x.bytes + q.bytes + k.bytes - 1)?)
+                .is_err()
+        );
     }
+    let mut wrong = cfg.clone();
+    wrong.kv_lora_rank *= 2;
+    assert!(InputWeights::new(weights, &wrong).is_err());
     // Use mounted storage only for input bounds checks, without reading it.
     let embedding = view(payload, 0, 3 * row)?;
     let target = view(payload, 3 * row, 3 * row)?;
