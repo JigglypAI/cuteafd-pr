@@ -102,7 +102,6 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
         kv: resolved.kv,
         decode_rows: resolved.decode_rows as u64,
         decode_graphs: resolved.decode_graphs,
-        host_prefix_enabled: resolved.host_prefix_enabled,
         spark_replies: layout.replies,
         prefill_waves: resolved.prefill.waves,
     })?;
@@ -1868,6 +1867,8 @@ mod tests {
         prefix.prefix_cache_entries = 0;
         let off = prefix_budget(&cfg, &resolved, &prefix, total)?;
         assert_eq!((off.host_prefix, off.marks), (None, 0));
+        prefix.host_cache_bytes = HostBudget::Bytes(768 << 20);
+        assert_eq!(prefix_budget(&cfg, &resolved, &prefix, total)?, off);
         Ok(())
     }
 
@@ -1988,12 +1989,6 @@ mod tests {
                 }
             ),
             Err(LayoutError::Capability(plan::ServingRefusal::CompressedSparkReplies))
-        );
-        let mut with_host_prefix = resolved.clone();
-        with_host_prefix.host_prefix_enabled = true;
-        assert_eq!(
-            check(&with_host_prefix, &base),
-            Err(LayoutError::Capability(plan::ServingRefusal::HostPrefixDeferred))
         );
         let mut with_graphs = resolved.clone();
         with_graphs.decode_graphs = true;

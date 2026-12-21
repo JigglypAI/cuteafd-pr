@@ -1,7 +1,7 @@
 //! NemoChonk engine launch options and pure CPU option resolution.
 use crate::shared::{
     prefill_packing::PackingMode,
-    prefix::{HostBudget, PrefixArgs, Toggle},
+    prefix::{PrefixArgs, Toggle},
 };
 use cuteafd_core::{GqaKvFormat, KvFormatError, KvPrecision};
 use cuteafd_loader_nemochonk::{
@@ -11,7 +11,7 @@ use cuteafd_loader_nemochonk::{
     },
     placement::families::nemochonk as recipe,
     plan::families::nemochonk::{
-        check_serving_capabilities, host_prefix_enabled, prefill_limits, ServingRefusal,
+        check_serving_capabilities, prefill_limits, ServingRefusal,
         ServingRequest, NEMOCHONK,
     },
 };
@@ -36,6 +36,8 @@ pub const MAX_MTP_DEPTH: usize = 3;
 pub use recipe::MAX_WAVES;
 
 #[derive(Debug, Clone, clap::Args)]
+// Match the launcher and planner without changing the shared default for other families.
+#[command(mut_arg("host_cache_bytes", |arg| arg.default_value("0")))]
 pub struct Args {
     /// Core View (`original`, `k8-compact`, `k6-compact`, or `fp8-compact`).
     #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original", value_parser = parse_core_view)]
@@ -147,7 +149,6 @@ pub struct Resolved {
     pub prefill: PrefillPlan,
     pub prefill_packing: PackingMode,
     pub decode_graphs: bool,
-    pub host_prefix_enabled: bool,
     pub mtp: usize,
     pub vision: MediaMode,
     pub vision_replicas: usize,
@@ -258,13 +259,6 @@ fn resolve_inner(
         devices.push(split);
     }
     let kv = NemoChonkKvFormats::resolve(Some(args.dsa_kv), Some(args.draft_kv))?;
-    let mut prefix = args.prefix.clone();
-    prefix.resolve_entries(usize::from(args.max_sequences));
-    let host_bytes = match prefix.host_cache_bytes {
-        HostBudget::Auto => None,
-        HostBudget::Bytes(bytes) => Some(bytes),
-    };
-    let host_prefix = host_prefix_enabled(host_bytes, prefix.prefix_cache_entries as u64);
     let prefill = prefill_shape(
         spark_ranks,
         prefill_limits(),
@@ -493,7 +487,6 @@ fn resolve_inner(
         kv,
         decode_rows: u64::from(requested),
         decode_graphs: args.decode_graphs,
-        host_prefix_enabled: host_prefix,
         spark_replies,
         prefill_waves: prefill.waves,
     })?;
@@ -526,7 +519,6 @@ fn resolve_inner(
         prefill,
         prefill_packing: args.prefill_packing,
         decode_graphs: args.decode_graphs,
-        host_prefix_enabled: host_prefix,
         mtp,
         vision,
         vision_replicas,
@@ -609,7 +601,6 @@ pub(super) mod tests {
         assert_eq!((r.decode_rows, r.concurrency, r.mtp), (64, 16, 3));
         assert_eq!(r.kv, NemoChonkKvFormats::DEFAULT);
         assert!(r.decode_graphs);
-        assert!(!r.host_prefix_enabled);
         assert_eq!(r.prefill_packing, PackingMode::Unrestricted);
         assert_eq!((r.prefill.waves, r.prefill.unit_rows), (1, 4096));
 
@@ -654,10 +645,21 @@ pub(super) mod tests {
         assert_eq!(compact.core_view, CoreView::Fp8Compact);
         assert_eq!(compact.core_mode, CoreNumericsMode::Mxfp8W8A8);
         assert_eq!(compact.kv.dsa, GqaRowServingLayout::Bf16);
+    }
 
-        // Prefix entries = 0 with default auto host budget also resolves cleanly (matches planner).
-        let no_prefix = resolve(&parse(&["--prefix-cache-entries", "0"]), &nano, true, 0).unwrap();
-        assert!(!no_prefix.host_prefix_enabled);
+    #[test]
+    fn host_cache_requires_an_explicit_budget_or_auto() {
+        use crate::shared::prefix::HostBudget;
+        let nano = nano_config();
+        for (flags, expected) in [
+            (&[][..], HostBudget::Bytes(0)),
+            (&["--host-cache-bytes", "auto"], HostBudget::Auto),
+            (&["--host-cache-bytes", "768MiB"], HostBudget::Bytes(768 << 20)),
+        ] {
+            let args = parse(flags);
+            assert_eq!(args.prefix.host_cache_bytes, expected);
+            resolve(&args, &nano, true, 0).unwrap();
+        }
     }
 
     #[test]
@@ -760,16 +762,6 @@ pub(super) mod tests {
         )
         .unwrap();
         assert!(with_graphs.decode_graphs);
-        // Default --host-cache-bytes=auto with active prefix entries fails closed.
-        assert!(matches!(
-            resolve(&parse(&[]), &nano, true, 0),
-            Err(OptionError::Capability(ServingRefusal::HostPrefixDeferred))
-        ));
-        // Explicit non-zero --host-cache-bytes fails closed even when prefix entries = 0.
-        assert!(matches!(
-            resolve(&parse(&["--prefix-cache-entries", "0", "--host-cache-bytes", "1GiB"]), &nano, true, 0),
-            Err(OptionError::Capability(ServingRefusal::HostPrefixDeferred))
-        ));
         assert!(matches!(
             resolve(&parse(&["--host-cache-bytes", "0", "--mtp", "2"]), &nano, false, 0),
             Err(OptionError::MissingMtp(2))

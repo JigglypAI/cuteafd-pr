@@ -41,7 +41,7 @@ mod placement;
 pub mod tests;
 
 pub use crate::placement::families::nemochonk::{
-    check_serving_capabilities, host_prefix_enabled, ServingRefusal, ServingRequest,
+    check_serving_capabilities, ServingRefusal, ServingRequest,
 };
 pub use placement::{header_inventory, header_inventory_for};
 
@@ -1139,6 +1139,8 @@ impl Family for NemoChonk {
                     runtime: RuntimeStatus::Planned,
                     accounting,
                     expert_tile_order: tile_order,
+                    host_ledger: None,
+                    unqualified_work_warnings: Vec::new(),
                     memory_layout: None,
                     placement_supported: false,
                     fits: false,
@@ -1159,6 +1161,8 @@ impl Family for NemoChonk {
                 runtime: RuntimeStatus::Planned,
                 accounting,
                 expert_tile_order: tile_order,
+                host_ledger: None,
+                unqualified_work_warnings: Vec::new(),
                 memory_layout: None,
                 placement_supported: false,
                 fits: false,
@@ -1182,6 +1186,8 @@ impl Family for NemoChonk {
                     runtime: RuntimeStatus::Planned,
                     accounting,
                     expert_tile_order: tile_order,
+                    host_ledger: None,
+                    unqualified_work_warnings: Vec::new(),
                     memory_layout: None,
                     placement_supported: false,
                     fits: false,
@@ -1197,7 +1203,7 @@ impl Family for NemoChonk {
         if let Err(refusal) = &outcome.capability {
             hints.push(Hint {
                 what: format!("NemoChonk serving capability refusal: {refusal}"),
-                how: "Adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16 KV, DECODE_ROWS=64|128, HOST_CACHE_BYTES=0, BF16 Spark replies, 1..=3 prefill waves).".into(),
+                how: "Adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16 KV, DECODE_ROWS=64|128, local host cache, BF16 Spark replies, 1..=3 prefill waves).".into(),
             });
         }
         let within_capacity = outcome
@@ -1252,6 +1258,8 @@ impl Family for NemoChonk {
                 runtime: RuntimeStatus::Serving,
                 accounting,
                 expert_tile_order: tile_order,
+                host_ledger: Some(outcome.host_ledger),
+                unqualified_work_warnings: outcome.warnings,
                 memory_layout: Some(outcome.memory_layout),
                 placement_supported: true,
                 fits: true,
@@ -1262,6 +1270,8 @@ impl Family for NemoChonk {
                 runtime: RuntimeStatus::Planned,
                 accounting,
                 expert_tile_order: tile_order,
+                host_ledger: Some(outcome.host_ledger),
+                unqualified_work_warnings: outcome.warnings,
                 memory_layout: Some(outcome.memory_layout),
                 placement_supported: false,
                 fits: false,

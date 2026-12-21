@@ -89,6 +89,8 @@ pub struct ExecutablePlan {
     pub accounting: ResidentAccounting,
     pub expert_tile_order: ExpertTileOrder,
     pub memory_layout: Option<MemoryLayout>,
+    pub host_ledger: Option<cuteafd_core::memory_layout::HostLayout>,
+    pub unqualified_work_warnings: Vec<cuteafd_core::unqualified_work::UnqualifiedWorkWarning>,
     pub placement_supported: bool,
     pub fits: bool,
     pub hints: Vec<Hint>,
@@ -391,6 +393,11 @@ pub(super) fn apply_executable(
     report.placement_supported = executable.placement_supported;
     report.fits = executable.fits;
     report.memory_layout = executable.memory_layout;
+    if let Some(host) = executable.host_ledger {
+        report.host_budget_bytes = host.host_budget_bytes;
+        report.host_ledger = Some(host);
+    }
+    report.unqualified_work_warnings.extend(executable.unqualified_work_warnings);
     report.hints.extend(executable.hints);
     let inventory = report
         .fitq2
@@ -594,6 +601,8 @@ mod tests {
                 runtime: RuntimeStatus::Serving,
                 accounting,
                 expert_tile_order: self.tile_order,
+                host_ledger: None,
+                unqualified_work_warnings: Vec::new(),
                 memory_layout,
                 placement_supported: true,
                 fits: true,

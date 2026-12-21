@@ -6228,8 +6228,7 @@ def test_nemochonk_flash_hybrid_1x_rtx_plus_2_sparks_dispatch(tmp_path, rtx_laye
 
 
 def test_nemochonk_host_cache_bytes_defaults_zero_and_forwards_explicit_override(tmp_path):
-    """Review #3372: NemoChonk defaults HOST_CACHE_BYTES=0 (fail-closed until #990)
-    while still forwarding explicit user overrides to both plan and serve."""
+    """NemoChonk defaults off and forwards deliberate opt-ins to both plan and serve."""
     default_res = _nemochonk_launch(tmp_path / "default")
     assert default_res.returncode == 0, default_res.stderr
     lines = default_res.stderr.splitlines()
@@ -6238,13 +6237,14 @@ def test_nemochonk_host_cache_bytes_defaults_zero_and_forwards_explicit_override
     assert _kv_flag(plan, "--host-cache-bytes") == "0", plan
     assert _kv_flag(serve, "--host-cache-bytes") == "0", serve
 
-    explicit_res = _nemochonk_launch(tmp_path / "explicit", "HOST_CACHE_BYTES=1GiB\n")
-    assert explicit_res.returncode == 0, explicit_res.stderr
-    elines = explicit_res.stderr.splitlines()
-    eplan = next(line for line in elines if "cuteafd plan " in line)
-    eserve = next(line for line in elines if "serve-nemochonk --snapshot" in line)
-    assert _kv_flag(eplan, "--host-cache-bytes") == "1GiB", eplan
-    assert _kv_flag(eserve, "--host-cache-bytes") == "1GiB", eserve
+    for budget in ("auto", "1GiB"):
+        explicit_res = _nemochonk_launch(tmp_path / budget, f"HOST_CACHE_BYTES={budget}\n")
+        assert explicit_res.returncode == 0, explicit_res.stderr
+        elines = explicit_res.stderr.splitlines()
+        eplan = next(line for line in elines if "cuteafd plan " in line)
+        eserve = next(line for line in elines if "serve-nemochonk --snapshot" in line)
+        assert _kv_flag(eplan, "--host-cache-bytes") == budget, eplan
+        assert _kv_flag(eserve, "--host-cache-bytes") == budget, eserve
 
 
 def test_nemochonk_tp2_2x_rtx_nano_and_flash_plus_sparks_dispatch(tmp_path):

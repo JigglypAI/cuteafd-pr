@@ -67,7 +67,6 @@ pub struct ServingRequest {
     pub kv: NemoChonkKvFormats,
     pub decode_rows: u64,
     pub decode_graphs: bool,
-    pub host_prefix_enabled: bool,
     pub spark_replies: cuteafd_core::spark_reply::SparkReplyFormats,
     pub prefill_waves: u64,
 }
@@ -84,8 +83,6 @@ pub enum ServingRefusal {
     UnsupportedDraftKv(cuteafd_core::GqaPlaneKvLayout),
     #[error("NemoChonk decode programs are exported at DECODE_ROWS 64 and 128, not {decode_rows}")]
     UnsupportedDecodeRows { decode_rows: u64 },
-    #[error("NemoChonk does not serve host prefix cache yet (pass --host-cache-bytes 0 / HOST_CACHE_BYTES=0 until #990)")]
-    HostPrefixDeferred,
     #[error("NemoChonk Spark replies do not support Ergo per-expert i8 or i6 formats")]
     CompressedSparkReplies,
     #[error("NemoChonk EXL3/FITQ Spark experts require BF16 prefill and decode replies")]
@@ -94,17 +91,6 @@ pub enum ServingRefusal {
     UnpackagedSparkReplies,
     #[error("NemoChonk admits 1..=3 prefill waves, not {waves}")]
     PrefillWaves { waves: u64 },
-}
-
-/// Whether the host prefix tier is requested (`HOST_CACHE_BYTES` / `--host-cache-bytes`):
-/// `Some(0)` disables the host tier, any explicit non-zero byte budget requests it, and
-/// `None` (`auto`) requests the host tier whenever `prefix_entries > 0`.
-pub const fn host_prefix_enabled(host_cache_bytes: Option<u64>, prefix_entries: u64) -> bool {
-    match host_cache_bytes {
-        Some(0) => false,
-        Some(_) => true,
-        None => prefix_entries > 0,
-    }
 }
 
 /// Single shared serving capability admission check consumed verbatim by both
@@ -133,9 +119,6 @@ pub fn check_serving_capabilities(req: &ServingRequest) -> Result<(), ServingRef
         return Err(ServingRefusal::UnsupportedDecodeRows {
             decode_rows: req.decode_rows,
         });
-    }
-    if req.host_prefix_enabled {
-        return Err(ServingRefusal::HostPrefixDeferred);
     }
     if req.sparks > 0 && req.spark_replies.selects_ergo_format() {
         return Err(ServingRefusal::CompressedSparkReplies);

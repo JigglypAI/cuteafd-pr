@@ -1410,8 +1410,7 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
         && !args.explicit_settings.contains("host_cache_bytes")
         && get("HOST_CACHE_BYTES").is_none()
     {
-        // Matches run-family.sh's NemoChonk default until #990 enables host prefix cache;
-        // explicit --host-cache-bytes=auto or HOST_CACHE_BYTES=auto still fails closed.
+        // Match run-family.sh and serve-nemochonk. Explicit auto opts into local retention.
         args.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(0);
     }
     if family == "inkling2" {
@@ -3122,6 +3121,27 @@ mod tests {
                 (Err(err), Err(want)) => assert!(err.to_string().contains(want), "{selected}: {err}"),
                 (got, want) => panic!("{selected} {cfg:?}: {got:?} vs {want:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn nemochonk_host_cache_matches_serve_default_and_respects_explicit_auto() {
+        use crate::shared::prefix::HostBudget;
+        for (setting, explicit, want) in [
+            (None, false, HostBudget::Bytes(0)),
+            (Some("auto"), false, HostBudget::Auto),
+            (Some("768MiB"), false, HostBudget::Bytes(768 << 20)),
+            (Some("0"), true, HostBudget::Auto),
+        ] {
+            let mut request = args(std::path::Path::new("/model"), 0, false);
+            if explicit {
+                request.explicit_settings.insert("host_cache_bytes".into());
+                request.host_cache_bytes = HostBudget::Auto;
+            }
+            let cfg = setting.into_iter().map(|s| ("HOST_CACHE_BYTES".into(), s.into())).collect();
+            resolve_config(&mut request, &cfg).unwrap();
+            resolve_family_config(&mut request, "nemochonk", &cfg).unwrap();
+            assert_eq!(request.host_cache_bytes, want);
         }
     }
 

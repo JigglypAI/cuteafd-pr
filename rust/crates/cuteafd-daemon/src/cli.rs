@@ -1296,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_and_every_serve_command_share_the_host_cache_default() {
+    fn serve_host_cache_defaults_match_family_planning() {
         use clap::{CommandFactory, Parser};
         use crate::shared::prefix::HostBudget;
         // The host tier sets how many prefix marks stay on each device, so a different default
@@ -1315,7 +1315,8 @@ mod tests {
         };
         assert_eq!((plan.host_cache_bytes, default("plan")), (HostBudget::DEFAULT, HostBudget::DEFAULT));
         for (family, serve, _) in crate::commands::family::FAMILIES {
-            assert_eq!(default(serve), plan.host_cache_bytes, "{family}: {serve} and plan resolve different host tiers");
+            let expected = if *serve == "serve-nemochonk" { HostBudget::Bytes(0) } else { plan.host_cache_bytes };
+            assert_eq!(default(serve), expected, "{family}: {serve} and plan resolve different host tiers");
         }
     }
 

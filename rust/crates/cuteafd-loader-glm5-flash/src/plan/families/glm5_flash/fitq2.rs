@@ -621,6 +621,8 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         runtime: RuntimeStatus::Planned,
         accounting,
         expert_tile_order: order,
+        host_ledger: None,
+        unqualified_work_warnings: Vec::new(),
         memory_layout: None,
         placement_supported: false,
         fits: false,

@@ -1673,7 +1673,7 @@ fn prefix_quota_is_admitted_once_and_invalid_tiers_are_refused() {
     opts.layout.as_mut().unwrap().host_cache_bytes = Some(2 << 30);
     let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
     assert!(report.fits && report.placement_supported);
-    assert!(!report.native_serving_admitted, "{:?}", report.hints);
+    assert!(report.native_serving_admitted, "{:?}", report.hints);
     assert_eq!(report.host_budget_bytes, 2 << 30);
     let ledger = report.host_ledger.as_ref().unwrap();
     assert_eq!(ledger.host_budget_bytes, report.host_budget_bytes);
@@ -1686,7 +1686,7 @@ fn prefix_quota_is_admitted_once_and_invalid_tiers_are_refused() {
     opts.layout.as_mut().unwrap().mimo_prefix_entries = 0;
     let off = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
     assert_eq!(off.host_budget_bytes, 0);
-    assert!(!off.native_serving_admitted);
+    assert!(off.native_serving_admitted, "{:?}", off.hints);
     opts.layout.as_mut().unwrap().host_cache_placement =
         cuteafd_core::remote_arena::HostCachePlacementMode::Spark;
     let refused = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
@@ -1780,19 +1780,18 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
                 o.layout.as_mut().unwrap().nemochonk_kv.draft = GqaPlaneKvLayout::I8;
             }),
         ),
-        (
-            "host prefix cache auto (entries > 0)",
-            Box::new(|o| {
-                o.layout.as_mut().unwrap().host_cache_bytes = None;
-            }),
-        ),
-        (
-            "host prefix cache explicit > 0",
-            Box::new(|o| {
-                o.layout.as_mut().unwrap().host_cache_bytes = Some(1 << 30);
-            }),
-        ),
     ];
+
+    for budget in [None, Some(768 << 20)] {
+        let mut opts = serveable_opts();
+        opts.layout.as_mut().unwrap().host_cache_bytes = budget;
+        let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        assert!(report.native_serving_admitted && report.wip_launchable(), "{:?}", report.hints);
+        assert!(report.host_budget_bytes > 0);
+        if let Some(bytes) = budget {
+            assert_eq!(report.host_budget_bytes, bytes);
+        }
+    }
 
     // Decode graphs enabled (`DECODE_GRAPHS=on`) is now uniformly admitted and wip-launchable.
     let mut graph_opts = serveable_opts();
@@ -1824,7 +1823,6 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
                 kv: NemoChonkKvFormats::DEFAULT,
                 decode_rows: 64,
                 decode_graphs: false,
-                host_prefix_enabled: false,
                 spark_replies: Default::default(),
                 prefill_waves: 1,
             }),
@@ -1875,7 +1873,6 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         kv: NemoChonkKvFormats::DEFAULT,
         decode_rows: 64,
         decode_graphs: false,
-        host_prefix_enabled: false,
         spark_replies: SparkReplyFormats::default(),
         prefill_waves: 3,
     };
@@ -1901,10 +1898,6 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         recipe::check_serving_capabilities(&recipe::ServingRequest { prefill_waves: 4, ..base }),
         Err(recipe::ServingRefusal::PrefillWaves { waves: 4 })
     );
-    assert!(recipe::host_prefix_enabled(None, 16));
-    assert!(!recipe::host_prefix_enabled(None, 0));
-    assert!(!recipe::host_prefix_enabled(Some(0), 16));
-    assert!(recipe::host_prefix_enabled(Some(1), 0));
 }
 
 #[test]
@@ -5603,6 +5596,19 @@ mod fitq2_native_tests {
                 },
             );
             let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+
+            if core_code == "fq6" {
+                let mut hosted = make_plan_opts(1, 0, Some(bank_manifest.clone()));
+                hosted.layout.as_mut().unwrap().host_cache_bytes = Some(768 << 20);
+                let report = input.plan(&hosted).unwrap();
+                assert!(report.executable(), "{:?}", report.hints);
+                let ledger = report.host_ledger.as_ref().unwrap();
+                assert_eq!(report.host_budget_bytes, 768 << 20);
+                assert_eq!(ledger.host_budget_bytes, report.host_budget_bytes);
+                assert!(ledger.items.iter().all(|item| item.category != Category::Prefix));
+                assert!(report.unqualified_work_warnings.iter().any(|warning|
+                    warning.area == "prefix_cache" && warning.cell.contains("host-prefix=local")));
+            }
 
             for (rtx, sparks) in [(1, 0), (2, 0), (1, 1), (1, 2), (1, 4), (1, 8)] {
                 let opts = make_plan_opts(rtx, sparks, Some(bank_manifest.clone()));

@@ -20,6 +20,7 @@ pub struct ServingCell<'a> {
     pub drafted: bool,
     pub vision: bool,
     pub kv: NemoChonkKvFormats,
+    pub host_prefix: bool,
 }
 
 impl ServingCell<'_> {
@@ -40,6 +41,9 @@ impl ServingCell<'_> {
             ("decode-rows", self.decode_rows.to_string()),
             ("kv", self.kv.dsa.label().into()),
         ];
+        if self.host_prefix {
+            settings.push(("host-prefix", "local".into()));
+        }
         if self.drafted {
             settings.push(("draft-kv", self.kv.draft.label().into()));
         }

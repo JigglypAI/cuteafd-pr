@@ -29,6 +29,28 @@ use std::collections::BTreeMap;
 
 const GIB: f64 = (1u64 << 30) as f64;
 
+/// The cache quota already includes prefix slabs. Report the other host owners separately.
+fn host_ledger(
+    plan: &p::ResolvedPlan,
+    total: u64,
+    free: u64,
+    headroom: u64,
+    host_prefix: Option<(u64, u64)>,
+) -> Result<HostLayout> {
+    let mut host_items = Vec::new();
+    for location in [p::Location::HOST, p::Location::PINNED] {
+        host_items.extend(
+            plan.items(location)?
+                .into_iter()
+                .filter(|i| i.category != Category::Prefix)
+                .map(|item| item.with_lifetime(ItemLifetime::PostReadyReserve)),
+        );
+    }
+    let quota = host_prefix.map_or(0, |(quota, _)| quota);
+    HostLayout::new(total, free, headroom, quota, host_items)
+        .context("NemoChonk host ledger overflow")
+}
+
 fn empty(notes: Vec<String>) -> MemoryLayout {
     MemoryLayout {
         devices: Vec::new(),
@@ -398,7 +420,6 @@ fn solve(
     let slot_bytes = host_geom.mark_bytes;
     let (total, free) = cuteafd_loader_plan::plan::layout::recipe_host_memory(opts)?;
     let entries = opts.prefix_entries("nemochonk");
-    let host_prefix_req = recipe::host_prefix_enabled(opts.host_cache_bytes, entries);
     let prefix = cache::prefix_budget(
         host_geom,
         total,
@@ -572,21 +593,9 @@ fn solve(
 
     report.encoder = encoder;
 
-    let mut host_items = Vec::new();
-    for location in [p::Location::HOST, p::Location::PINNED] {
-        host_items.extend(
-            plan.items(location)?
-                .into_iter()
-                .filter(|i| i.category != Category::Prefix)
-                .map(|item| item.with_lifetime(ItemLifetime::PostReadyReserve)),
-        );
-    }
-    let quota = host_prefix.map_or(0, |(quota, _)| quota);
-    report.host_budget_bytes = quota;
-    report.host_ledger = Some(
-        HostLayout::new(total, free, host_headroom, quota, host_items)
-            .context("NemoChonk host ledger overflow")?,
-    );
+    let host = host_ledger(&plan, total, free, host_headroom, host_prefix)?;
+    report.host_budget_bytes = host.host_budget_bytes;
+    report.host_ledger = Some(host);
     report.phase_ledger = Some(SolvedPhaseLedger::from(&plan));
     report.onboard_layers = Some(onboarded);
     report.max_pool_tokens_no_onboard = no_onboard;
@@ -651,6 +660,7 @@ fn solve(
         drafted: mtp,
         vision: vision_active,
         kv,
+        host_prefix: host_prefix.is_some(),
     };
     report.unqualified_work_warnings.extend(cell.unmeasured());
 
@@ -663,7 +673,6 @@ fn solve(
         kv,
         decode_rows,
         decode_graphs: opts.decode_graphs,
-        host_prefix_enabled: host_prefix_req,
         spark_replies: opts.spark_reply_formats,
         prefill_waves: shape.waves,
     });
@@ -695,7 +704,7 @@ fn solve(
     if let Err(refusal) = capability {
         report.hints.push(cuteafd_loader_plan::plan::Hint {
             what: format!("NemoChonk serving capability refusal: {refusal}"),
-            how: "adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16 KV, DECODE_ROWS=64|128, DECODE_GRAPHS=on|off, HOST_CACHE_BYTES=0, BF16 Spark replies or release FP8/NVFP4 with Nano MXFP4 experts, 1..=3 prefill waves)".into(),
+            how: "adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16 KV, DECODE_ROWS=64|128, DECODE_GRAPHS=on|off, local host cache, BF16 Spark replies or release FP8/NVFP4 with Nano MXFP4 experts, 1..=3 prefill waves)".into(),
         });
     }
     if let Err(missing) = exl3_export_ready {
@@ -751,6 +760,8 @@ fn solve(
 
 /// Solved memory-admission outcome for [`super::NemoChonk`]'s native FITQ 2.0 executable plan seam.
 pub(super) struct Fitq2SolveOutcome {
+    pub host_ledger: HostLayout,
+    pub warnings: Vec<cuteafd_core::unqualified_work::UnqualifiedWorkWarning>,
     pub memory_layout: MemoryLayout,
     pub onboard_layers: usize,
     pub prefill_rows: u64,
@@ -870,7 +881,6 @@ pub(super) fn solve_fitq2(
     let slot_bytes = host_geom.mark_bytes;
     let (total, free) = cuteafd_loader_plan::plan::layout::recipe_host_memory(opts)?;
     let entries = opts.prefix_entries("nemochonk");
-    let host_prefix_req = recipe::host_prefix_enabled(opts.host_cache_bytes, entries);
     let prefix = cache::prefix_budget(
         host_geom,
         total,
@@ -1055,7 +1065,6 @@ pub(super) fn solve_fitq2(
         kv,
         decode_rows,
         decode_graphs: opts.decode_graphs,
-        host_prefix_enabled: host_prefix_req,
         spark_replies: opts.spark_reply_formats,
         prefill_waves: shape.waves,
     });
@@ -1090,7 +1099,21 @@ pub(super) fn solve_fitq2(
         },
     ];
 
+    let cell = ServingCell {
+        cfg,
+        core: ctx.input.checkpoint().core_view(),
+        rtx: gpus,
+        sparks,
+        concurrency: slots,
+        decode_rows,
+        drafted: mtp,
+        vision: vision_active,
+        kv,
+        host_prefix: host_prefix.is_some(),
+    };
     Ok(Fitq2SolveOutcome {
+        host_ledger: host_ledger(&plan, total, free, host_headroom, host_prefix)?,
+        warnings: cell.unmeasured(),
         memory_layout: MemoryLayout {
             devices,
             pool_tokens: plan.pool_tokens,

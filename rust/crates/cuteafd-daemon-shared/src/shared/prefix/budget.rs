@@ -29,9 +29,8 @@ impl std::fmt::Display for HostBudget {
 }
 
 impl HostBudget {
-    /// `--host-cache-bytes` when unset, for `plan` and every serve command alike: the host tier
-    /// decides how many prefix marks stay on the device, so the plan admits serving's placement
-    /// only when both start from this one value.
+    /// Shared default for plan and serve. NemoChonk overrides both to zero because
+    /// the host tier changes how many prefix marks stay on each device.
     pub const DEFAULT: Self = Self::Auto;
 
     pub fn explicit_bytes(self) -> u64 {

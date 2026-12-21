@@ -2955,7 +2955,8 @@ mod tests {
         ensure!(
             cfg.n_heads == 16 && args.peers.is_empty() && !resolved.has_vision()
                 && resolved.decode_rows == 64 && !resolved.decode_graphs
-                && !resolved.host_prefix_enabled && resolved.concurrency >= 2 && resolved.context >= 2200,
+                && prefix.host_cache_bytes == crate::shared::prefix::HostBudget::Bytes(0)
+                && resolved.concurrency >= 2 && resolved.context >= 2200,
             "expected text-only Nano with two cache slots and a 2200-token window"
         );
         // Only these ignored tests override public resolution for integer KV.
@@ -2983,7 +2984,6 @@ mod tests {
         // Exercise staging, eviction and promotion only in the private host tests.
         if hosted {
             prefix.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(1 << 30);
-            resolved.host_prefix_enabled = true;
         }
         let prompts = load_prompts(Path::new(&std::env::var("NEMOCHONK_BMS_PROMPTS")?), None)?;
         ensure!(prompts.iter().any(|p| p.input_ids.len() >= 2200), "missing sparse golden prompt");
