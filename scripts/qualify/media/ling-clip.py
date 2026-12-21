@@ -107,6 +107,9 @@ def main(out):
     timestamps = [0., 1., 2.]
     # bailingmm_utils_video pads the odd tail before preprocess. Let the
     # pinned image processor align the padded timestamps with temporal grids.
+    frame_factor = int(os.environ.get("FRAME_FACTOR", 2))
+    if frame_factor != prep["temporal_patch_size"] or (-len(rgb)) % frame_factor != 1:
+        raise ValueError("expected one repeated frame for the odd Ling clip")
     processor_config = SimpleNamespace(**prep)
     processor_config._preprocess_torch = image._preprocess_torch.__get__(processor_config)
     video = image.preprocess(
