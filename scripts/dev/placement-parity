@@ -15,7 +15,10 @@ For a synced worker, --worker-hint emits advisory metadata only.
 After each publication, roll scripts/build/placement-parity-archives.json to
 the latest two reviewed batches on the same fork pin. Update the four original
 INPUTS.json SHA-256s, source-map selection keys, replay counts, fork, toolchain
-and PMUL identities together. A new pin needs two retained measurements before
+and PMUL identities together. Pin each batch's label counts and SHA-256 of
+canonical(catalog.dense_recipe(...)) from its reviewed native exporter.
+Refresh GC_FILES in placement_groups/preflight.py and the staging inputs
+below with the manifest. A new pin needs two retained measurements before
 cutover. A reviewed successor may run historical staging checks only. For
 these, --head verifies the active source and projects the candidate code with
 archived fork, lock and jobs in TMPDIR. Use --check-staging to inspect that
@@ -76,15 +79,15 @@ def check_archive_pin(spec, lock):
         raise ValueError("invalid placement archive pair")
 
 
-# Reviewed Batch 19 transition. Never infer compatibility from ancestry.
-ARCHIVE_COMMIT = "b23d41047c586a62a1ee0ca1da51b42914e85419"
-ARCHIVE_JOBS = "1698594b593a94531af002d1f8ec5a19122097654fae061367cbfa593d756e4d"
+# Reviewed Wave 74 sources. Never infer compatibility from ancestry.
+ARCHIVE_COMMIT = "f9bb4e7d165d43fbc5563c9209fbc1e5ee0eaa29"
+ARCHIVE_JOBS = "9521e64463c40e6bab7bb12ea99ddb133d0db5c6a7dc08a5263420ee6353b8ae"
 ARCHIVE_DENSE = "python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
-ARCHIVE_DENSE_SHA256 = "87f64a30c4e39cb1f86c431e1dd0c607b304d6fd8077bbe458c92192f2efce36"
+ARCHIVE_DENSE_SHA256 = "06f15e14760f5f2775663256ae94570b5798d1008a73872b4ceeb2822c9df6c9"
 ARCHIVE_PINNED = "python/tools/lib/_pinned_sparkinfer.py"
-ARCHIVE_PINNED_SHA256 = "d3ef20b5edb2c2a3dd08bac496861396ed6df89b77bca441d4f88f9252ecb455"
+ARCHIVE_PINNED_SHA256 = "aec907f56473c1a8d1b6e8442b4de1fa30bf797501109ffc8465835182b50c7c"
 SUCCESSOR = {
-    parity.MANIFEST: "3df3cde2b330ba11f57293ce6ff606e29bb3b1c562acda896d1a2166da34c143",
+    parity.MANIFEST: "7b685fbb22367edb1be9e5af15ed67e424a1de434749763af5e1977a6d4fcef6",
     sources.LOCK: "5f8e83247d04461e7496d88f9a2072abda3c12f900a8ac0c46a13bd6002b283f",
     parity.JOBS: "9521e64463c40e6bab7bb12ea99ddb133d0db5c6a7dc08a5263420ee6353b8ae",
     ARCHIVE_DENSE: "06f15e14760f5f2775663256ae94570b5798d1008a73872b4ceeb2822c9df6c9",

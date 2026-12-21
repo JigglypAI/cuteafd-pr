@@ -1,31 +1,37 @@
 {
   "schema": 1,
-  "revision": "d4b72088587a60193de7252914cbad962d5fca0b",
-  "source_tree_sha256": "7d56b1d379e951e232c1c06827b60f0c80a0493d2c0d1a36d58219721ca354a8",
+  "revision": "6606dc3d3814e801723c276ad65566ed86038de6",
+  "source_tree_sha256": "a32afcfd3238e86b5cbe1431fa8a38b0a82416ae783d5b72cec6eafc7e5d6534",
   "toolchain_xxh128": "203c1aaab3c4013cff29cf4d3ae94f7e",
   "pmul": {
-    "sm120": "9fd82c92caaa2922201c9bee7c959de03dbd10a458c2f7573be15137d2513aa5",
-    "sm121": "5c3affcd7568490123264193e0223bafba0cb0966939eeb32747470f89d88509",
-    "worker_union": "226f82d6f040caae2ee53a9c8ce3b920590733c1666bc67ea079321f81a7ccef"
+    "sm120": "a84d199bb192d4fd0f4ce20d5eb86dae24b4e79d1916b78747dd551a96cfb0d7",
+    "sm121": "6b95375d9244ce2dfca80768a2602d77c14172ab9f96056be31ec54a62680df9",
+    "worker_union": "8cd6a3a75b0f037a9a972917a4a64303ae70974b9655efb169a7db16f25b964a"
   },
-  "rebuilds": 34,
-  "changed_reads": 34,
+  "rebuilds": 37,
+  "changed_reads": 37,
   "batches": [
     {
-      "batch": 19,
-      "all": "0b270b8e3598b030875495bf3c4e614c8f68ca6f510d08e13f0c646d66ad5884",
-      "v4": "02c88f9c7caad8bbe1359672e617b17497456deb6d023c9d8912c9935d5b4e78",
-      "selection": "64255c3996e4258f117a76a5ee45cc16",
-      "views": 496,
-      "payload_bytes": 22015915
+      "batch": 71,
+      "all": "cd0ef07e578a190d7a60017409a8139613621ec979df582757a6ac495172d170",
+      "v4": "287acf2900039b6e7590950fb5fffecb76e399b91963bf6bdf66075ac67f018a",
+      "selection": "b488f3b984e72bc5b29777a4c3a7e604",
+      "views": 461,
+      "payload_bytes": 23709654,
+      "labels": 9195,
+      "generic_labels": 6857,
+      "dense_recipe_sha256": "5dc8bc88b6d348d21b5d7d67e4690ae5528482cad5261921ae5305094487f0aa"
     },
     {
-      "batch": 20,
-      "all": "2b24a6beed7cd560d1c60262be0e81fec62eea99ede9a0503e4d779fb7485dc9",
-      "v4": "3dc51846f731e7182ab8f522923356cbfd6e21eaac4643f74b1415aeacd3307c",
-      "selection": "3b39ed1bd9e2ffef8e900e9c28fbeb7e",
-      "views": 496,
-      "payload_bytes": 22015915
+      "batch": 74,
+      "all": "0a6edb6d3d1e3929b126f1d4998e116741f6b2df92ff47b7eb70fbb8725e8c83",
+      "v4": "78b171f2a74f6d6e5fda4435b5a66278b0f4d78aeeff70483690c336f88fcdd6",
+      "selection": "b488f3b984e72bc5b29777a4c3a7e604",
+      "views": 461,
+      "payload_bytes": 23740153,
+      "labels": 9213,
+      "generic_labels": 6875,
+      "dense_recipe_sha256": "6aab3c5d114860e02e4931d8fa4f5d431ffa3cb2118a10c85276fa1b66e687ae"
     }
   ]
 }

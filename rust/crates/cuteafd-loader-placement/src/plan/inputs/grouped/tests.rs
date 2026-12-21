@@ -71,6 +71,9 @@ struct Batch {
     selection: String,
     views: usize,
     payload_bytes: usize,
+    labels: usize,
+    generic_labels: usize,
+    dense_recipe_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +97,10 @@ fn spec() -> &'static ArchiveSpec {
         assert_eq!(spec.schema, 1);
         assert!(spec.batches[0].batch < spec.batches[1].batch);
         assert!(spec.changed_reads <= spec.rebuilds);
+        for batch in &spec.batches {
+            assert!(batch.generic_labels > 0 && batch.generic_labels < batch.labels);
+            hex(&batch.dense_recipe_sha256, 64).unwrap();
+        }
         spec
     })
 }
@@ -164,8 +171,11 @@ fn activation_rejects_pending_missing_and_crossed_pins() {
     let releases = store.join("releases");
     fs::create_dir_all(&releases).unwrap();
     let [first, second] = &spec().batches;
-    let view = store.join("sets").join(&first.selection).join("all");
-    let raw = canonical(json!({"schema":1, "set":second.selection})).unwrap();
+    let view = store
+        .join("sets")
+        .join(digest(first.all.as_bytes()))
+        .join("all");
+    let raw = canonical(json!({"schema":1, "set":digest(second.all.as_bytes())})).unwrap();
     let token = digest(&raw);
     let path = releases.join(&token);
     let read = |pin| activated_with(&view, "all", pin, || panic!("unvalidated checkout"));
@@ -302,7 +312,6 @@ fn check_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins) {
     let expected = || request(checkout, pins);
     let snapshot = read(root, &expected()).unwrap();
     assert_eq!(snapshot.receipt_bytes, pins.receipt_bytes);
-    // Both batches have identical final views despite different input keys.
     // Match each complete path-to-SHA256 map against Python's archive digest.
     let inventories = ["all", "v4"].map(|view| {
         let prefix = format!("{view}/");
@@ -316,10 +325,13 @@ fn check_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins) {
         (view.to_owned(), format!("{:x}", Sha256::digest(bytes)))
     });
     assert_eq!(BTreeMap::from(inventories), pins.views_sha256);
+    // Two distinct sets can have identical selection sources.
+    assert_ne!(pins.set, other.set);
+    let wrong_selection = digest(pins.selection.as_bytes());
     for (mismatch, reason) in [
         (
             Request {
-                selection_xxh128: &other.selection,
+                selection_xxh128: &wrong_selection,
                 ..expected()
             },
             "placement selection mismatch",

@@ -28,7 +28,8 @@ LOCK = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_bytes())
 # Generic partitioning is fixed by the reviewed taxonomy. Packages follow the
 # checked-in invocation inventory.
 PACKAGES = len(JOBS["all"]) - 1 + len(JOBS["v4"]) - len(catalog.CONTEXTS)
-GROUPS = 35 + PACKAGES
+GENERIC_GROUPS = 37
+GROUPS = GENERIC_GROUPS + PACKAGES
 
 
 def _module(name, path):
@@ -97,7 +98,27 @@ def _package_input(kind, job, root, metadata):
             if name.startswith(prefix) and name.endswith(("/v41_exl3.json", "/v41_exl3_routes.json"))}
 
 
-def _measurements(archives, layout):
+def _archive_dense(manifest, reference):
+    # Pin catalog.dense_recipe from each reviewed exporter. The FITQ input
+    # transform changed between waves even though the fork stayed fixed.
+    header = manifest["families"]["dense_trellis_k6"]
+    recipe = {key: header[key] for key in ("architectures", "row_policies", "v41_programs", "mul1_programs")}
+    if hashlib.sha256(identity.canonical(recipe)).hexdigest() != reference["dense_recipe_sha256"]:
+        raise ValueError("wrong archived dense recipe")
+    return recipe
+
+
+def test_archive_dense_rejects_changed_recipe():
+    recipe = catalog.dense_recipe(*_dense())
+    header = {"families": {"dense_trellis_k6": recipe}}
+    pin = {"dense_recipe_sha256": hashlib.sha256(identity.canonical(recipe)).hexdigest()}
+    assert _archive_dense(header, pin) == recipe
+    recipe["row_policies"].pop()
+    with pytest.raises(ValueError, match="wrong archived dense recipe"):
+        _archive_dense(header, pin)
+
+
+def _measurements(archives, layout, reference):
     for kind, (root, metadata) in archives.items():
         observed = set()
         for job, context in zip(JOBS[kind], metadata["exports"], strict=True):
@@ -114,7 +135,7 @@ def _measurements(archives, layout):
                     assert len([p for p in generic["programs"] if p["family"] == "kimi_pmul1x_k2_shared"]) == 24
                     assert all(p["family"] == "kimi_pmul1x_k1p5" for p in generic["programs"][-6:])
                     del generic["programs"][-6:]
-                    dense = catalog.dense_recipe(*_dense())
+                    dense = _archive_dense(generic, reference)
                 layout[scope], fragments = normalizer.split(scope, generic, LOCK["revision"],
                                                          LOCK["source_tree_sha256"], dense)
                 for part, data in fragments.items():
@@ -297,8 +318,12 @@ def test_retained_pair_reuse(tmp_path):
         archives = {k: (Path(p), _archive(Path(p), digest))
                     for k, p, digest in zip(("all", "v4"), paths, hashes, strict=True)}
         layout = {"packages": []}
-        workers = {_evidence_request(*row): row[2:] for row in _measurements(archives, layout)}
+        workers = {_evidence_request(*row): row[2:] for row in _measurements(archives, layout, reference)}
         assert len(workers) == GROUPS
+        assert sum(len(raw) for _, raw, _ in workers.values()) == reference["labels"]
+        generic = [job for job in workers if "/programs/" in job.name]
+        assert len(generic) == GENERIC_GROUPS
+        assert sum(len(workers[job][1]) for job in generic) == reference["generic_labels"]
         report = store.plan_reuse(tmp_path, workers, receipts)
         assert identity.canonical(report) == identity.canonical(store.plan_reuse(tmp_path, workers, receipts))
         calls = []
@@ -364,8 +389,8 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
             if scope == "all":
                 rows = [{"name": p["name"], "labels": p["labels"]} for p in inputs["programs"]]
                 original = normalizer.payload({"manifest": {**inputs, "programs": []}, "programs": rows})
-                assert hashlib.sha256(original).hexdigest() == "c6e832797bc8dd89c27254cd8f2f7d8e26e25940b7a046d99e622ac4b6721358"
-                dense = catalog.dense_recipe(*_dense())
+                assert hashlib.sha256(original).hexdigest() == "d119fcca3f7262da5049c3721ce9779c24ec4f4efb56afd12580d64b3a3fafc4"
+                dense = _archive_dense(inputs, BASELINE)
             native[scope] = inputs
             catalogs[scope] = offline.catalog_digest(inputs)
             layouts[scope], parts = normalizer.split(scope, inputs, LOCK["revision"], LOCK["source_tree_sha256"], dense)
@@ -379,13 +404,14 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
         runs[0], runs[1] = runs[1], runs[0]
         with pytest.raises(ValueError, match="catalog order|invalid program run"):
             offline.check_catalogs(layouts, requests, catalogs)
-        assert len(before) == 35 and sum(len(labels) for _, labels in before.values()) == 6014
+        assert len(before) == GENERIC_GROUPS
+        assert sum(len(labels) for _, labels in before.values()) == BASELINE["generic_labels"]
         from scripts.lib.placement_groups import declarations, recipes, sources
         files = {name: sources.File("100644", (ROOT / name).read_bytes()) for name in (recipes.JOBS, sources.LOCK)}
         derived, rows = declarations.requests({"engine": sources.Tree(files)}, native,
-                                              catalog.dense_recipe(*_dense()))
+                                              _archive_dense(native["all"], BASELINE))
         assert len(rows) == GROUPS and sum("labels" not in row for row in rows) == PACKAGES
-        print(f"Baseline pre-dispatch generic=35 labels=6014 packages={PACKAGES}")
+        print(f"Baseline pre-dispatch generic={len(before)} labels={BASELINE['generic_labels']} packages={PACKAGES}")
     archives = {
         "all": (a, _archive(a, BASELINE["all"])),
         "v4": (v, _archive(v, BASELINE["v4"])),
@@ -394,7 +420,7 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
     tmp_path = tmp_path / "placement-offline"
     tmp_path.mkdir()
     layout, groups, labels = {"packages": []}, [], 0
-    for name, owner, context, raw, data in _measurements(archives, layout):
+    for name, owner, context, raw, data in _measurements(archives, layout, BASELINE):
         if "/programs/" not in name:
             _check_archived_inventory_mutations(name, context, raw, data)
         if source and "/programs/" in name:
@@ -417,7 +443,7 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
                 assert records.labels_xxh128(row["labels"]) == group.job.labels_xxh128
             else:
                 assert identity.key("package-labels", group.job.recipe_xxh128) == group.job.labels_xxh128
-    assert labels == 8573
+    assert labels == BASELINE["labels"]
     expected_owners = set(catalog.FAMILIES)
     if "fp8/fp8-nemochonk_nano" not in {j[0] for j in JOBS["all"][1:]}:
         expected_owners.remove("nemochonk")

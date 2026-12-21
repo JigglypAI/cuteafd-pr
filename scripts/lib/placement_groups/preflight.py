@@ -65,7 +65,7 @@ GC_SCRIPTS = {
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.
 PARITY_MANIFEST = 'scripts/build/placement-parity-archives.json'
-GC_FILES = {**GC_SCRIPTS, PARITY_MANIFEST: '3df3cde2b330ba11f57293ce6ff606e29bb3b1c562acda896d1a2166da34c143'}
+GC_FILES = {**GC_SCRIPTS, PARITY_MANIFEST: '7b685fbb22367edb1be9e5af15ed67e424a1de434749763af5e1977a6d4fcef6'}
 
 
 def require(ok, message):
