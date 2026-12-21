@@ -43,6 +43,8 @@ pub mod draft_qualification;
 
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+mod mul1_tests;
 
 /// Explicit execution phase for selecting bitwise-invariant decode/verify kernels
 /// (`*_m128` when `decode_rows > 64`) versus prefill kernels. Never infer phase
