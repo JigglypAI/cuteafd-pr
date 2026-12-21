@@ -4,6 +4,9 @@ Run scripts/build/cuteafd-dev.sh cpu -- python3 scripts/qualify/media/ling-clip.
 with a writable artifact directory mounted in the container. The dev image has
 torch but no transformers. Load the pinned vendor vision definitions and selected
 processor methods without importing the language model or loading its weights.
+Keep CPU execution single-threaded. A four-thread regeneration on torch
+2.12.0a0+5aff3928d8.nv26.05 exited 139 before reporting features. The
+failing operation was not isolated.
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 from PIL import Image
 from safetensors import safe_open
 from tokenizers import Tokenizer
@@ -85,9 +89,14 @@ def main(out):
     config = json.loads((ROOT / "config.json").read_text())
     prep = json.loads((ROOT / "preprocessor_config.json").read_text())
     tokenizer = Tokenizer.from_file(str(ROOT / "tokenizer.json"))
-    image = vendor(IMAGE, {"_preprocess_torch", "rescale_torchvision", "normalize_torchvision"},
-                   F=tv, ChannelDimension=SimpleNamespace(FIRST="first", LAST="last"),
-                   get_image_size=lambda x, **kwargs: x.shape[:2])
+    image = vendor(
+        IMAGE, {"preprocess", "_preprocess_torch", "rescale_torchvision", "normalize_torchvision",
+                "make_batched_videos_torch"},
+        F=tv, np=np, ChannelDimension=SimpleNamespace(FIRST="first", LAST="last"),
+        get_image_size=lambda x, **kwargs: x.shape[:2], is_valid_image=torch.is_tensor,
+        validate_preprocess_arguments=lambda **kwargs: None,
+        BatchFeature=lambda data, tensor_type: data,
+    )
     # Three photographs from the pinned Transformers fixtures. Only the
     # vendor's reshape needs a padded fourth frame.
     photos = Path("third_party/transformers/tests/fixtures/tests_samples/COCO")
@@ -96,11 +105,18 @@ def main(out):
         for name in ("000000004016.png", "000000039769.png", "apple.jpg")
     ]).permute(0, 2, 3, 1)
     timestamps = [0., 1., 2.]
-    patches, grid = image._preprocess_torch(
-        SimpleNamespace(**prep), torch.cat([rgb, rgb[-1:]]), input_data_format="last",
-        do_resize=False, do_rescale=True, rescale_factor=1/255, do_normalize=True,
-        **{k: prep[k] for k in ("patch_size", "temporal_patch_size", "merge_size", "image_mean", "image_std")})
-    grid = torch.tensor([grid])
+    # bailingmm_utils_video pads the odd tail before preprocess. Let the
+    # pinned image processor align the padded timestamps with temporal grids.
+    processor_config = SimpleNamespace(**prep)
+    processor_config._preprocess_torch = image._preprocess_torch.__get__(processor_config)
+    video = image.preprocess(
+        processor_config, images=None, videos=torch.cat([rgb, rgb[-1:]]),
+        videos_timestamps_seconds=[timestamps + timestamps[-1:]], input_data_format="last",
+        do_resize=False, resample=Image.Resampling.BICUBIC, do_convert_rgb=False,
+        do_rescale=True, rescale_factor=1/255, do_normalize=True,
+    )
+    patches = torch.from_numpy(video["pixel_values_videos"])
+    grid = torch.from_numpy(video["video_grid_thw"])
     reference = vendor(MODEL, {"get_vision_position_ids", "get_rope_index"})
     processor = vendor(PROCESSOR, {"_expand_video_tokens"})
     owner = SimpleNamespace(image_processor=SimpleNamespace(**prep),
@@ -110,7 +126,7 @@ def main(out):
         setattr(owner, name, tokenizer.id_to_token(config[name + "_id"]))
     prompt = "Before" + owner.video_start_token + owner.video_token + owner.video_end_token + "After"
     expanded = processor._expand_video_tokens(owner, [prompt], dict(
-        video_grid_thw=grid, video_timestamps_seconds=[[0.5, 2.0]]))[0]
+        video_grid_thw=grid, video_timestamps_seconds=video["video_timestamps_seconds"]))[0]
     ids = torch.tensor([tokenizer.encode(expanded, add_special_tokens=False).ids])
     positions, delta = reference.get_rope_index(
         owner, ids, (ids == config["video_token_id"]).long()*2, video_grid_thw=grid)
