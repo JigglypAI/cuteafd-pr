@@ -31,6 +31,8 @@ pub mod programs;
 mod ready;
 pub mod rope;
 mod scatter;
+#[cfg(test)]
+mod clip_scatter;
 pub mod scheduler;
 pub mod serve;
 pub mod startup;
