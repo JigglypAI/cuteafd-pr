@@ -283,8 +283,7 @@ impl History {
         Ok(())
     }
 
-    // Mirror GlmfIndexExpand's dense branch, including the open pool and -1 padding.
-    fn prepare(&mut self, keep: usize, writes: &[i64]) -> Result<()> {
+    fn prepare(&self, keep: usize, writes: &[i64]) -> Result<()> {
         ensure!(
             !writes.is_empty() && writes.len() <= self.lengths.len(),
             "invalid MTP history row count"
@@ -292,14 +291,26 @@ impl History {
         ensure!(keep <= self.slots.len(), "uninitialized MTP prefix");
         ensure!(
             writes.len() <= self.limit - keep,
-            "MTP history needs DSA pool selection"
+            "sparse MTP history awaits device validation"
         );
-        for (row, &slot) in writes.iter().enumerate() {
+        for &slot in writes {
             let slot = i32::try_from(slot)?;
             ensure!(
                 !self.slots[..keep].contains(&slot),
                 "MTP write aliases retained prefix"
             );
+        }
+        Ok(())
+    }
+
+    // Only the small-cache and scattered dense paths need a host expansion.
+    fn dense_indices(&mut self, writes: &[i64]) -> Result<()> {
+        let keep = self.slots.len();
+        ensure!(
+            keep + writes.len() <= SPARSE_TOPK,
+            "MTP dense expansion overflow"
+        );
+        for row in 0..writes.len() {
             let indices = &mut self.indices[row * SPARSE_TOPK..][..SPARSE_TOPK];
             indices[..keep].copy_from_slice(&self.slots[..keep]);
             for (dst, &src) in indices[keep..].iter_mut().zip(&writes[..=row]) {
@@ -490,7 +501,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         let layout = SharedLayout::new(rows, inter, packed)?;
         let router = Router::load(device, programs, cfg, rows)?;
         let producer = (capacity > Storage::dense_limit(cfg)?)
-            .then(|| index::Producer::load(programs, cfg, &input.weights, rows, cap))
+            .then(|| index::Producer::load(programs, cfg, &input.weights, rows, capacity, cap))
             .transpose()?;
         let storage = Storage::plan(
             cfg,
@@ -575,6 +586,10 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         // SAFETY: fresh destination on this device, no queued users. The lane
         // borrows this stream for every upload and writer launch.
         device.run(|| unsafe {
+            if let Some(producer) = &self.producer {
+                let dst = producer.selection.upload_buffer(buffers.scratch.buffer)?;
+                device.library.reserve_h2d_ordered(dst, stream.raw)?;
+            }
             for dst in [&buffers.slots, &buffers.indices, &buffers.lengths] {
                 device.library.reserve_h2d_ordered(dst.buffer, stream.raw)?;
             }
@@ -789,8 +804,8 @@ impl MlaLane<'_, '_, '_> {
             }
             // Both normalized inputs are still live. Stage the FP8 query
             // and FP32 head weights in latent until selection, before the
-            // reader reuses it. Only dense selection is enabled so far.
-            if let Some(producer) = &self.producer {
+            // reader reuses it.
+            let expanded = if let Some(producer) = &mut self.producer {
                 let [keys, pools] = b.index.as_ref().context("missing MTP index cache")?;
                 let bytes = size_of_val(slots);
                 let key_slots = view(b.slots.buffer, bytes, bytes)?;
@@ -821,18 +836,36 @@ impl MlaLane<'_, '_, '_> {
                         &[count],
                         stream.raw,
                     )?;
+                    producer.selection.launch(
+                        stream,
+                        &b.history.slots,
+                        slots,
+                        key_slots,
+                        pools.buffer,
+                        iq,
+                        weights,
+                        b.scratch.buffer,
+                        b.indices.buffer,
+                        b.lengths.buffer,
+                    )?
                 }
-            }
+            } else {
+                false
+            };
             // SAFETY: both slices contain initialized i32s. The reserved uploads
             // and reader follow the writer on the bound stream. The scratch
             // plane is free after absorption and indexing on this stream.
             unsafe {
-                for (dst, src) in [
-                    (b.indices.buffer, &b.history.indices[..rows * SPARSE_TOPK]),
-                    (b.lengths.buffer, &b.history.lengths[..rows]),
-                ] {
-                    let bytes = std::slice::from_raw_parts(src.as_ptr().cast(), size_of_val(src));
-                    device.library.copy_h2d_reserved(dst, bytes, stream.raw)?;
+                if !expanded {
+                    b.history.dense_indices(slots)?;
+                    for (dst, src) in [
+                        (b.indices.buffer, &b.history.indices[..rows * SPARSE_TOPK]),
+                        (b.lengths.buffer, &b.history.lengths[..rows]),
+                    ] {
+                        let bytes =
+                            std::slice::from_raw_parts(src.as_ptr().cast(), size_of_val(src));
+                        device.library.copy_h2d_reserved(dst, bytes, stream.raw)?;
+                    }
                 }
                 self.reader.launch(
                     &[
@@ -1114,6 +1147,7 @@ fn glmf_fitq2_mtp_causal_history() -> Result<()> {
     assert!(h.prepare(0, &[1, 2, 3, 4]).is_err());
     assert!(h.prepare(1, &[4]).is_err());
     h.begin(0, &[64, 3, 256])?;
+    h.dense_indices(&[64, 3, 256])?;
     assert_eq!(h.lengths, [1, 2, 3]);
     for (row, slots) in h.indices.chunks_exact(SPARSE_TOPK).enumerate() {
         assert_eq!(&slots[..=row], &[64, 3, 256][..=row]);
@@ -1121,11 +1155,13 @@ fn glmf_fitq2_mtp_causal_history() -> Result<()> {
     }
     h.slots.extend([64, 3, 256]);
     assert!(h.prepare(2, &[3]).is_err());
-    h.prepare(1, &[256])?;
+    h.begin(1, &[256])?;
+    h.dense_indices(&[256])?;
     assert_eq!(&h.indices[..3], &[64, 256, -1]);
     h.slots.clear();
     h.slots.extend(0..2048);
-    h.prepare(2048, &[2048, 2049, 2050])?;
+    h.begin(2048, &[2048, 2049, 2050])?;
+    h.dense_indices(&[2048, 2049, 2050])?;
     assert_eq!(h.lengths, [2049, 2050, 2051]);
     h.slots.push(2048);
     assert!(h.prepare(2049, &[2049, 2050, 2051]).is_err());

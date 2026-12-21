@@ -3,6 +3,7 @@
 mod index;
 pub mod kv;
 mod router;
+mod selection;
 use super::super::GlmNextConfig;
 use super::{Allocation, DenseWeights, GlmfHead};
 use crate::shared::{

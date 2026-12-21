@@ -46,6 +46,7 @@ pub(super) fn outputs(latent: Buffer, rows: usize, heads: usize) -> Result<[Buff
 }
 
 pub(super) struct Producer<'a> {
+    pub selection: selection::Selection<'a>,
     pub program: Program<'a>,
     pub scratch: usize,
     pub slots: Vec<i64>,
@@ -57,6 +58,7 @@ impl<'a> Producer<'a> {
         cfg: &GlmNextConfig,
         weights: &InputWeights<'_, 'a>,
         rows: usize,
+        capacity: usize,
         cap: &str,
     ) -> Result<Self> {
         let name = format!("glmf_index_producer_{cap}");
@@ -124,9 +126,14 @@ impl<'a> Producer<'a> {
             .and_then(|q| q.checked_add(size(2 * DIM + heads)?))
             .context("MTP index scratch overflow")?;
         ensure!(scratch >= minimum, "short MTP index scratch");
+        let selection = weights
+            .input_norm
+            .device
+            .run(|| selection::Selection::load(programs, cfg, heads, rows, capacity, cap))?;
         Ok(Self {
+            scratch: scratch.max(selection.bytes()),
+            selection,
             program,
-            scratch,
             slots: vec![0; rows * 3],
         })
     }
