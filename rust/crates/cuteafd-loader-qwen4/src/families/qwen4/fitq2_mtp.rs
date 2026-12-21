@@ -250,6 +250,65 @@ impl MtpNative {
         })
     }
 
+    pub fn split_feedback(&self) -> bool {
+        !self.dense.is_empty() || !self.fp8.is_empty()
+    }
+
+    /// Bind only programs that the target does not already load. The resulting
+    /// charge is consumed by both live admission and the compact executor.
+    pub fn admit_programs(
+        &self,
+        bank: &mut super::ProgramBankVerification,
+        topology: &super::Qwen4Fitq2Topology,
+        sms: &[usize],
+        manifest: &std::path::Path,
+    ) -> Result<Vec<String>> {
+        if !self.split_feedback() {
+            return Ok(Vec::new());
+        }
+        let manifest: serde_json::Value = serde_json::from_reader(std::fs::File::open(manifest)?)?;
+        ensure!(manifest["programs"].as_array().is_some_and(|rows| rows.iter()
+            .any(|row| row["name"] == "qwen4moe_mtp_norm")), "missing qwen4moe_mtp_norm for split MTP feedback");
+        let (decode, prefill) = (topology.decode_rows, topology.prefill_rows);
+        if !self.fp8.is_empty() {
+            return self.fp8_programs(&manifest, decode, prefill);
+        }
+        let charges = bank.core_charges.with_fitq_mtp(self, decode, prefill, bank.resolved_prefill.core, sms, &manifest)?;
+        let extra = charges.programs.iter().filter(|name| !bank.dense_core_programs.contains(name))
+            .cloned().collect();
+        bank.core_charges = charges;
+        Ok(extra)
+    }
+
+    /// Only the entry owner needs these native W8A16 programs. Decode and
+    /// verification use the same capacity stage for every live row count.
+    fn fp8_programs(
+        &self,
+        bank: &serde_json::Value,
+        decode: usize,
+        prefill: usize,
+    ) -> Result<Vec<String>> {
+        use cuteafd_ffi::{
+            draft_projection::ProjectionOutput,
+            native_attention::{validate_decode_package_geometry, validate_package_geometry},
+        };
+        use crate::families::qwen4::core_admission::FP8_SCRATCH_BYTES;
+        let mut programs = std::collections::BTreeSet::new();
+        for &[n, k] in self.fp8().values() {
+            for (name, scratch) in [
+                validate_decode_package_geometry(bank, k, n, decode, ProjectionOutput::Bf16)?,
+                validate_package_geometry(bank, k, n, prefill, ProjectionOutput::Bf16)?,
+            ] {
+                ensure!(
+                    scratch == FP8_SCRATCH_BYTES,
+                    "{name}: MTP FP8 scratch differs from the borrowed z plane"
+                );
+                programs.insert(name);
+            }
+        }
+        Ok(programs.into_iter().collect())
+    }
+
     pub fn dense(&self) -> &[DenseProjectionStaging] {
         &self.dense
     }

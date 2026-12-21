@@ -3267,11 +3267,13 @@ pub mod test_fixture {
             ("qwen4moe_attn_kv", 2048, 512, "bf16", false),
             ("qwen4moe_attn_index_qk", 2048, 640, "bf16", false),
             ("qwen4moe_shared_down", 512, 2048, "bf16", false),
+            ("qwen4moe_mtp_fc", 2048, 2048, "bf16", false),
         ];
 
         let ptrs = |ps: &[&str]| ps.iter().map(|p| json!({"name": p})).collect::<Vec<_>>();
         let mut progs: Vec<Value> = moe_plan::EXPECTED_COMPACT_CORE_NAMES
             .iter()
+            .chain(["qwen4moe_mtp_norm"].iter())
             .map(|&name| {
                 json!({
                     "name": name,
@@ -3289,6 +3291,7 @@ pub mod test_fixture {
         let mut row_policies = Vec::new();
         let mut emitted_io = BTreeSet::new();
         for (shape, k, n, out_dt, is_head) in dense_shapes {
+            if shape == "qwen4moe_mtp_fc" && core_code != "fq6" { continue; }
             let core_name = format!("trellis_{shape}_{core_book}");
             let in_name = format!("trellis_input_k{k}_bf16");
             let out_name = format!("trellis_output_n{n}_{out_dt}");

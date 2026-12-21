@@ -1360,7 +1360,48 @@ pub(super) mod tests {
         args.max_context = args.pool_tokens;
         let cfg = plan.geometry();
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let live = prepare_fitq2_execution_gate(&args, cfg, view, MountMode::DirectMount, &[188, 188])?;
+        let mut live = prepare_fitq2_execution_gate(&args, cfg, view, MountMode::DirectMount, &[188, 188])?;
+        let target_charges = live.bank.core_charges.clone();
+        let admit = |bank: &mut ProgramBankVerification| {
+            plan.admit_programs(bank, &live.topology, &[188, 188], &manifest)
+        };
+        let mut kit: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        let rows = kit["programs"].as_array_mut().unwrap();
+        let norm = rows.remove(rows.iter().position(|p| p["name"] == "qwen4moe_mtp_norm").unwrap());
+        fs::write(&manifest, serde_json::to_vec(&kit)?)?;
+        if plan.split_feedback() {
+            assert!(admit(&mut live.bank).unwrap_err().to_string().contains("qwen4moe_mtp_norm"));
+            let fp8 = cuteafd_loader_placement::plan::testing::qwen4_moe_fp8_programs(plan.fp8(), true);
+            kit["families"]["native_attention"] = fp8["families"]["native_attention"].clone();
+            let rows = kit["programs"].as_array_mut().unwrap();
+            rows.extend(fp8["programs"].as_array().unwrap().iter().cloned());
+            rows.push(norm);
+            let mut incomplete = kit.clone();
+            incomplete["programs"].as_array_mut().unwrap().retain(|p| {
+                let name = p["name"].as_str().unwrap();
+                !name.contains("mtp_fc") && !name.contains("n2048_k2048")
+            });
+            fs::write(&manifest, serde_json::to_vec(&incomplete)?)?;
+            assert!(admit(&mut live.bank).is_err());
+            assert_eq!(live.bank.core_charges, target_charges);
+            fs::write(&manifest, serde_json::to_vec(&kit)?)?;
+        }
+        let programs = admit(&mut live.bank)?;
+        assert_eq!(live.bank.core_charges.ranks[1], target_charges.ranks[1]);
+        assert_eq!(live.bank.core_charges.ranks[0].body.len(),
+            target_charges.ranks[0].body.len() + plan.dense().len());
+        if !plan.split_feedback() {
+            assert!(programs.is_empty());
+            assert_eq!(live.bank.core_charges, target_charges);
+        } else if plan.fp8().is_empty() {
+            assert!(programs.iter().any(|p| p.contains("mtp_fc")));
+            assert_eq!(programs.iter().any(|p| p.ends_with("_a8")), live.bank.resolved_prefill.core.dense());
+        } else {
+            assert!(programs.iter().any(|p| p.ends_with("_m64")));
+            assert!(programs.iter().any(|p| p.ends_with("_m4096")));
+            assert!(!programs.iter().any(|p| p.ends_with("_m128")));
+            assert_eq!(live.bank.core_charges, target_charges);
+        }
         let table = Qwen4Fitq2MemoryTable::build(
             &live.catalog, &live.topology, None, args.fitq_prefill, Some(&manifest), live.spark_reply,
         )?;
@@ -1405,9 +1446,17 @@ pub(super) mod tests {
         assert!(host.host.mtp_upload.is_some());
         assert_eq!(host.host.mtp_pinned_logits, mtp_pinned_logits_bytes(true, true, cfg.vocab_size as u64)?);
         let staging = draft_load_staging(plan)?;
-        assert_eq!(staging.members.len(), 3);
+        assert_eq!(staging.members.len(), 2 + usize::from(!plan.dense().is_empty()));
         assert!(staging.members.iter().all(|a| a.lifetime == Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }));
-        assert!(staging.peak() >= plan.routed.transient_expert_staging_bytes);
+        let reader = mount_load(plan)?;
+        let read_bytes = reader.pinned_source + reader.full_row_cache + reader.pinned_tables;
+        let dense_bytes = cuteafd_loader_placement::formats::fitq2::dense_batch_peak_transient_bytes(plan.dense())?;
+        let routed_bytes = plan.routed.transient_expert_staging_bytes;
+        for (name, expected) in [("dense", dense_bytes), ("reader", read_bytes), ("routed", routed_bytes)] {
+            assert_eq!(staging.members.iter().find(|m| m.id == format!("qwen.host.fitq2.mtp.{name}"))
+                .map(|m| m.bytes), (expected > 0).then_some(expected));
+        }
+        assert_eq!(staging.peak(), dense_bytes.max(read_bytes).max(routed_bytes));
         Ok(())
     }
 

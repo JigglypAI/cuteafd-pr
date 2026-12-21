@@ -3007,7 +3007,7 @@ impl Opened {
             );
             rank_sms.push(device.run(|| self.library.sm_count())?);
         }
-        let bank = verify_program_bank(
+        let mut bank = verify_program_bank(
             &catalog,
             &topology,
             &args.manifest,
@@ -3015,6 +3015,12 @@ impl Opened {
             fitq2.spark_reply,
             &rank_sms,
         )?;
+        let draft_rows = topology.bound_rows();
+        let draft_experts = draft.map(|d| d.placement(&self.cfg, &fitq2.view, draft_rows)).transpose()?;
+        let draft_programs = draft.map(|d| d.native().admit_programs(
+            &mut bank, &topology, &rank_sms, &args.manifest,
+        )).transpose()?.unwrap_or_default();
+        let split_feedback = draft.is_some_and(|d| d.native().split_feedback());
         let staging = Qwen4Fitq2StagingPlan::build(
             &fitq2.view,
             &catalog,
@@ -3077,27 +3083,29 @@ impl Opened {
         );
         cuteafd_bench::context::set_resolved("mtp", "0");
 
-        let draft_fp8_programs = draft.map(|d| d.fp8_programs(
-            &args.manifest, live_fitq2.topology.decode_rows, prefill.unit_rows as usize,
-        )).transpose()?.unwrap_or_default();
         let attn_plan = attention_plan(args, draft.is_some())?;
-        let selected = |name: &str| {
+        let selected = |rank: usize, name: &str| {
             !name.ends_with("_live") && programs::selected(Qwen4Architecture::Moe, name, args.kv_format)
+                && (name != "qwen4moe_mtp_norm" || rank == 0 && split_feedback)
         };
         let mut programs = Vec::with_capacity(devices.len());
-        for &device in &devices {
+        for (rank, &device) in devices.iter().enumerate() {
             programs.push(device.run(|| {
                 self.library
                     .programs()?
                     .with_manifest(&args.manifest)?
-                    .with_attention_plan(attn_plan, selected)
+                    .with_attention_plan(attn_plan, |name| selected(rank, name))
             })?);
         }
         for (rank, program) in programs.iter().enumerate() {
+            if rank == 0 && split_feedback {
+                program.spec("qwen4moe_mtp_norm")?;
+                for name in &draft_programs { program.spec(name)?; }
+            }
             program
                 .capacities()
                 .require_context(self.cfg.family_id(), args.max_context)?;
-            programs::validate_selected(&self.cfg, program, args.max_context, args.kv_format, selected)?;
+            programs::validate_selected(&self.cfg, program, args.max_context, args.kv_format, |name| selected(rank, name))?;
             for stage_name in &live_fitq2.bank.compact_stage_programs {
                 ensure!(
                     program.contains(stage_name),
@@ -3113,7 +3121,7 @@ impl Opened {
             |id| {
                 let rank = usize::from(peer_id == Some(id));
                 let (loaded, skipped) = programs[rank].load_matching(|name| {
-                    selected(name) || rank == 0 && draft_fp8_programs.iter().any(|p| p == name)
+                    selected(rank, name) || rank == 0 && draft_programs.iter().any(|p| p == name)
                 })?;
                 tracing::info!(rank, loaded, skipped, "Qwen4 MoE native FITQ 2.0 programs loaded");
                 if devices.len() == 2 {
@@ -3189,8 +3197,6 @@ impl Opened {
                 (None, Vec::new(), None)
             };
 
-        let draft_rows = (prefill.unit_rows as usize).max(live_fitq2.topology.decode_rows);
-        let draft_experts = draft.map(|d| d.placement(&self.cfg, &live_fitq2.view, draft_rows)).transpose()?;
         let draft_memory = draft.map(|d| -> Result<_> {
             Ok(cuteafd_loader_qwen4::families::qwen4::fitq2::Fitq2DraftMemory {
                 plan: d.native(),
@@ -3479,7 +3485,7 @@ impl Opened {
         engine.bind_compact_core(
             Some(live_fitq2.bank.core_charges.clone()),
             &live_fitq2.bank.dense_core_programs,
-            &draft_fp8_programs,
+            &draft_programs,
             CorePrefill {
                 fitq: live_fitq2.bank.resolved_prefill.core,
                 mul1: Policy::Exact,

@@ -98,39 +98,6 @@ impl<'a> DraftExecution<'a> {
         self.workspace
     }
 
-    /// Only the entry owner needs these native W8A16 programs. Decode and
-    /// verification use the same capacity stage for every live row count.
-    pub fn fp8_programs(
-        &self,
-        manifest: &Path,
-        decode: usize,
-        prefill: usize,
-    ) -> Result<Vec<String>> {
-        use cuteafd_ffi::{
-            draft_projection::ProjectionOutput,
-            native_attention::{validate_decode_package_geometry, validate_package_geometry},
-        };
-        use cuteafd_loader_qwen4::families::qwen4::core_admission::FP8_SCRATCH_BYTES;
-        if self.plan.fp8().is_empty() {
-            return Ok(Vec::new());
-        }
-        let bank = serde_json::from_reader(std::fs::File::open(manifest)?)?;
-        let mut programs = std::collections::BTreeSet::new();
-        for &[n, k] in self.plan.fp8().values() {
-            for (name, scratch) in [
-                validate_decode_package_geometry(&bank, k, n, decode, ProjectionOutput::Bf16)?,
-                validate_package_geometry(&bank, k, n, prefill, ProjectionOutput::Bf16)?,
-            ] {
-                ensure!(
-                    scratch == FP8_SCRATCH_BYTES,
-                    "{name}: MTP FP8 scratch differs from the borrowed z plane"
-                );
-                programs.insert(name);
-            }
-        }
-        Ok(programs.into_iter().collect())
-    }
-
     pub fn placement(
         &self,
         cfg: &Qwen4Config,
@@ -443,6 +410,7 @@ mod tests {
             )?;
         let bf16 = MtpNative::plan(&view, MtpNativeFormat::Bf16, order, device.id)?;
         let fp8 = MtpNative::plan(&view, MtpNativeFormat::BlockFp8, order, device.id)?;
+        crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &bf16)?;
         assert_eq!(fp8.routed_pair, QWEN4_FITQ2_3BPW_PAIR);
         assert_eq!(fp8.routed, bf16.routed);
         assert_eq!(fp8.fp8().len(), 10);
@@ -479,18 +447,7 @@ mod tests {
         let norm = read(&w.norm_hidden)?;
         drop(w);
         let execution = DraftExecution::plan(&view, &fp8, &manifest, 2048)?;
-        let fp8_manifest = bank.path().join("fp8.json");
-        fs::write(
-            &fp8_manifest,
-            serde_json::to_vec(
-                &cuteafd_loader_placement::plan::testing::qwen4_moe_fp8_programs(fp8.fp8(), true),
-            )?,
-        )?;
-        let programs = execution.fp8_programs(&fp8_manifest, 64, 2048)?;
-        assert!(programs.iter().any(|p| p.ends_with("_m64")));
-        assert!(programs.iter().any(|p| p.ends_with("_m4096")));
-        assert!(!programs.iter().any(|p| p.ends_with("_m128")));
-        assert!(execution.fp8_programs(&fp8_manifest, 64, 4097).is_err());
+        crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &fp8)?;
         let draft = execution.mount(device, std::ptr::null_mut())?;
         assert_eq!(draft.experts.layers(), &[cfg.layers]);
         let w = draft.weights;
@@ -600,7 +557,6 @@ mod tests {
             assert_eq!(owner.bytes, layout.bytes() as u64);
         }
         let execution = DraftExecution::plan(&view, &plan, &manifest, 2048)?;
-        assert!(execution.fp8_programs(&manifest, 64, 2048)?.is_empty());
         let placement = execution.placement(&cfg, &view, 2048)?;
         assert_eq!(placement.layers, [cfg.layers]);
         assert_eq!(placement.arena_bytes, plan.expert_arena().bytes() as u64);
