@@ -454,7 +454,8 @@ def qwen4moe_draft_bf16_shapes():
 # fp8-compact (#613): the Qwen4-35B-A3B MC keep-list converted at load to block FP8, [N, K].
 # GDN in_proj_qkv / attention q_proj, GDN in_proj_z, GDN out_proj / attention o_proj,
 # attention k/v_proj and shared gate/up_proj, the indexer's index_qk_proj, shared down_proj.
-QWEN4MOE_FP8_CORE_SHAPES = ((8192, 2048), (4096, 2048), (2048, 4096), (512, 2048), (640, 2048), (2048, 512))
+# Includes the square MTP feedback FCs.
+QWEN4MOE_FP8_CORE_SHAPES = ((2048, 2048), (8192, 2048), (4096, 2048), (2048, 4096), (512, 2048), (640, 2048), (2048, 512))
 QWEN4MOE_FP8_HEAD_SHAPE = (248320, 2048)
 
 

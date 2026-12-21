@@ -248,6 +248,7 @@ ERNIE55F_SHAPES = (*ERNIE55F_TARGET_SHAPES, ("ernie55f_draft_feature", 12288, 40
 # expert by whole layer, so every projection is a side-1 whole shape. The gated q_proj
 # shares the GDN in_proj_qkv geometry, o_proj the GDN out_proj, and the shared-expert
 # gate/up share k/v's. GDN in_proj_a/b (N32) and the shared-expert gate (N1) stay BF16.
+QWEN4MOE_MTP_FC = ("qwen4moe_mtp_fc", 2048, 2048, 1)
 QWEN4MOE_SHAPES = (
     ("qwen4moe_qkv", 2048, 8192, 1),
     ("qwen4moe_gdn_z", 2048, 4096, 1),
@@ -389,6 +390,9 @@ def shapes_for(families):
             if _key(item) not in seen:
                 result.append(item)
                 seen.add(_key(item))
+    # The optional draft FCs use fq6 only, without a K8 sibling.
+    if "qwen4moe" in families and _fitq_dense(6) and _key(QWEN4MOE_MTP_FC) not in seen:
+        result.append(QWEN4MOE_MTP_FC)
     return tuple(result)
 
 
@@ -749,6 +753,8 @@ def _codebooks(name, bits=6, shared=None):
     of a geometry other selected families also use."""
     if shared and (name, bits) in shared:
         return shared[(name, bits)]
+    if name == QWEN4MOE_MTP_FC[0]:
+        return _fitq_dense(bits)
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
     if name.startswith(("hy4f_", "hy4_", "ernie55f_", "ergo_", "v41_")):

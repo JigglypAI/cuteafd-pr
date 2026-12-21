@@ -641,6 +641,11 @@ def test_qwen4moe_fitq_cores_cover_every_geometry_in_any_build(monkeypatch, fuse
             assert all(p["shape"].startswith("qwen4moe_") or p["codebook"].startswith("fitq")
                        and (p["input_features"], p["output_features"], p["sharded_side"]) in QWEN4MOE_GEOMETRIES
                        for p in policies if p not in base_policies)
+        (fc,) = [p for p in policies if p["shape"] == "qwen4moe_mtp_fc"]
+        assert (fc["input_features"], fc["output_features"], fc["sharded_side"]) == (2048, 2048, 1)
+        assert fc["codebook"] == "fitq_q4k6" and fc["native_program"] in names
+        assert ("a8_program" in fc) == a8
+        assert not a8 or fc["a8_program"] in names
         for geometry in QWEN4MOE_GEOMETRIES:
             for bits, code in ((6, "fitq_q4k6"), (8, "fitq_plain8")):
                 rows = [p for p in policies if (p["input_features"], p["output_features"], p["sharded_side"]) == geometry
