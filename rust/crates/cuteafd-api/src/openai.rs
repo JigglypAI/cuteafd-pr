@@ -450,6 +450,10 @@ pub struct NativeRequest {
     pub media: Vec<Arc<cuteafd_loader_io::media::PreparedImage>>,
     pub audio: Vec<Arc<cuteafd_loader_io::media::audio::PreparedAudio>>,
     pub max_tokens: usize,
+    /// Client `ignore_eos`: keep generating past the model's EOS token.
+    pub ignore_eos: bool,
+    /// Client `min_tokens`: do not stop on EOS before this many tokens.
+    pub min_tokens: u32,
     /// Resolved target-sampling parameters. `TargetSamplingParams::greedy()`
     /// keeps the legacy device-argmax route; anything else selects from the
     /// full vocabulary through the shared exact sampler.
@@ -927,6 +931,8 @@ pub(crate) struct Built {
     literal_spans: cuteafd_loader_io::LiteralSpans,
     constraint: Option<NativeConstraint>,
     max_tokens: usize,
+    ignore_eos: bool,
+    min_tokens: u32,
     sampling: TargetSamplingParams,
     stop_token_ids: Vec<u32>,
     processor: OutputProcessor,
@@ -1139,6 +1145,16 @@ fn build_shielded(
         encoding.sampling_defaults(&mut body);
     }
     let sampling = request_target_sampling(&body).map_err(Rejection::bad)?;
+    let ignore_eos = match body.get("ignore_eos") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(Rejection::bad("ignore_eos must be boolean")),
+    };
+    let min_tokens = match body.get("min_tokens") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| Rejection::bad("min_tokens must be a non-negative 32-bit integer"))?,
+    };
     // V4.1's checkpoint encoder also takes a numeric budget (1-100), which the
     // adapter's enum cannot parse: take it out here and apply it after rendering.
     let v41_budget = v41_numeric_effort(&mut body, &profile.encoding).map_err(Rejection::bad)?;
@@ -1609,7 +1625,7 @@ fn build_shielded(
     }
     let (prompt, literal_spans) = if let Some(spans) = direct_literals { (prompt, spans) }
         else { shield.finish(prompt, matches!(profile.encoding, ModelEncoding::DeepseekV41)) };
-    Ok(Built { receipt, prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, validator,
+    Ok(Built { receipt, prompt, literal_spans, constraint, max_tokens, ignore_eos, min_tokens, sampling, stop_token_ids, processor, validator,
         work: MediaWork { images: image_sources, media: media_sources, videos, audio: audio_sources },
         probe, streaming, include_usage, id, model, stop_sequences, tap, finish_detail })
 }
@@ -1750,7 +1766,7 @@ impl Submitter {
     /// handle; the gateway accounts its own turns from their events instead.
     pub(crate) async fn submit(&self, profile: &ModelProfile, built: Built, usage: Option<crate::usage::UsageHandle>,
         chat_accounting: bool) -> Result<Running, Rejection> {
-        let Built { receipt, prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, mut validator, work, probe,
+        let Built { receipt, prompt, literal_spans, constraint, max_tokens, ignore_eos, min_tokens, sampling, stop_token_ids, processor, mut validator, work, probe,
             streaming, include_usage, id, model, tap, finish_detail, .. } = built;
         if let Some(reason) = self.recorded_health.reason() {
             return Err(Rejection::terminal_unavailable(reason));
@@ -1804,6 +1820,8 @@ impl Submitter {
             constraint,
             images: prepared.images,
             max_tokens,
+            ignore_eos,
+            min_tokens,
             sampling,
             stop_token_ids,
             events,
@@ -4131,6 +4149,59 @@ mod tests {
                 assert_eq!(body["error"]["message"], expected);
                 worker.await.unwrap();
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn ignore_eos_and_min_tokens_reach_native_request_and_default_off() {
+        for streaming in [false, true] {
+            for (extra, expected_ignore, expected_min) in [
+                (json!({"ignore_eos": true, "min_tokens": 200}), true, 200u32),
+                (json!({}), false, 0u32),
+            ] {
+                let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+                let worker = tokio::spawn(async move {
+                    let job = rx.recv().await.unwrap();
+                    assert_eq!(job.ignore_eos, expected_ignore);
+                    assert_eq!(job.min_tokens, expected_min);
+                    for event in [
+                        InferenceChunk::Ready { system_fingerprint: None,
+                            prompt_usage: PromptUsage { prompt_tokens: 12, prompt_cache_hit_tokens: 0 } },
+                        InferenceChunk::Text { content: "ok".into(), content_tokens: 1 },
+                        InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                    ] { job.events.send(Ok(event)).unwrap(); }
+                });
+                let profile = ModelProfile::default();
+                let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+                    std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
+                let mut body = json!({"model": MODEL, "messages": [{"role": "user", "content": "Hi"}],
+                    "max_tokens": 8, "stream": streaming});
+                if let Some(object) = body.as_object_mut() {
+                    if let Some(extra) = extra.as_object() {
+                        for (key, value) in extra { object.insert(key.clone(), value.clone()); }
+                    }
+                }
+                let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let _ = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                worker.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ignore_eos_and_min_tokens_reject_wrong_types() {
+        for (field, value) in [("ignore_eos", json!("yes")), ("min_tokens", json!(-1)), ("min_tokens", json!(1.5))] {
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+            let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+                std::time::Duration::from_secs(5), ConsoleHub::disabled(), ModelProfile::default());
+            let mut body = json!({"model": MODEL, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8});
+            body[field] = value;
+            let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
+                .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+            assert!(rx.try_recv().is_err());
         }
     }
 }

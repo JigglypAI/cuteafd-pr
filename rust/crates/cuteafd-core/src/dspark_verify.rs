@@ -65,13 +65,27 @@ pub fn verify_dspark_greedy(
 /// `None` disables EOS stopping for fixed-length numerical qualification.
 pub fn verify_dspark_greedy_vocab(inputs: &[u32], target_next: &[u32], eos: Option<u32>,
     remaining: usize, vocab: usize) -> Result<GreedyVerification, &'static str> {
+    match eos {
+        Some(id) => verify_dspark_greedy_vocab_masked(inputs, target_next, id, true,
+            |_| true, remaining, vocab),
+        None => verify_dspark_greedy_vocab_masked(inputs, target_next, 0, false,
+            |_| false, remaining, vocab),
+    }
+}
+
+/// Vocabulary-parametric greedy verification with a per-position EOS rule.
+/// `anchor_eos` says whether the anchor row may be EOS; `eos_unmasked(i)`
+/// says whether EOS stops the batch at emitted position `i`.
+pub fn verify_dspark_greedy_vocab_masked(inputs: &[u32], target_next: &[u32], eos: u32,
+    anchor_eos: bool, eos_unmasked: impl Fn(usize) -> bool, remaining: usize, vocab: usize)
+    -> Result<GreedyVerification, &'static str> {
     if inputs.is_empty() || inputs.len() != target_next.len() {
         return Err("verification requires nonempty corresponding target rows");
     }
-    if remaining == 0 || eos == Some(inputs[0]) {
+    if remaining == 0 || (anchor_eos && inputs[0] == eos) {
         return Err("completed request cannot verify another anchor");
     }
-    if vocab == 0 || eos.is_some_and(|id| id as usize >= vocab)
+    if vocab == 0 || eos as usize >= vocab
         || inputs.iter().chain(target_next).any(|&id| id as usize >= vocab) {
         return Err("verification token outside target vocabulary");
     }
@@ -87,7 +101,7 @@ pub fn verify_dspark_greedy_vocab(inputs: &[u32], target_next: &[u32], eos: Opti
         if matched {
             result.accepted_inputs += 1;
         }
-        result.eos = eos == Some(token);
+        result.eos = eos_unmasked(i) && token == eos;
         result.length_limit = result.emitted.len() == remaining;
         if !matched || result.eos || result.length_limit {
             break;

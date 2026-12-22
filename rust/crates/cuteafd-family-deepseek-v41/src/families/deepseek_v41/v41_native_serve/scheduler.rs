@@ -33,7 +33,7 @@ pub fn exercise_distributed_decode<'t, 'd, 'a: 'd>(lib: &'a NativeLibrary,
     let mut prefixes = PrefixCache::disabled();
     let image_keys = super::prefix::media_keys(tokens, &[])?;
     let mut request = Active { constraint: None, ticket: console::Ticket::new(id, 0, None), lease,
-        job: NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 4, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
+        job: NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 4, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
         decoder: cuteafd_loader_io::streaming_token_decoder(snapshot, false)?, anchor,
         generated: 0, buffered: 0, finished: false, cacheable: false, failed: false,
         tokens: tokens.to_vec(), image_keys, next_after_commit: None,
@@ -92,6 +92,31 @@ pub(super) struct Active<'a> {
     /// Loop abort: the per-request guard, built at admission from the live knobs.
     loop_abort: LoopAbort,
 }
+/// Whether EOS stopping is suppressed for the token that brings the generated
+/// count to `generated_including_token`. `ignore_eos` suppresses it for the
+/// whole reply; `min_tokens` suppresses it until that many tokens have been
+/// generated. With both unset (`false`, `0`) this is always false, so the
+/// default path is unchanged.
+fn eos_masked(ignore_eos: bool, min_tokens: u32, generated_including_token: usize) -> bool {
+    ignore_eos || (generated_including_token as u64) < u64::from(min_tokens)
+}
+
+/// EOS argument for draft position `i` (0-based in the batch): `None` while
+/// EOS is masked at the generated count that position brings, `Some(1)`
+/// otherwise.
+fn draft_eos_at(ignore_eos: bool, min_tokens: u32, generated: usize, i: usize) -> Option<u32> {
+    if eos_masked(ignore_eos, min_tokens, generated + i + 1) { None } else { Some(1) }
+}
+
+/// Whether a draft commit finishes the request: an emitted EOS that is not
+/// masked, or the length limit.
+fn draft_finishing(ignore_eos: bool, min_tokens: u32, generated: usize, emitted: &[u32],
+    max_tokens: usize) -> bool {
+    emitted.iter().enumerate().any(|(i, &token)| {
+        token == 1 && !eos_masked(ignore_eos, min_tokens, generated + i + 1)
+    }) || generated + emitted.len() >= max_tokens
+}
+
 impl Active<'_> {
     fn id(&self) -> u64 { self.ticket.id() }
     fn lane(&self) -> usize { self.ticket.lane() }
@@ -107,6 +132,7 @@ impl Active<'_> {
         self.anchor = token;
         self.tokens.push(token);
         self.generated += 1;
+        let masked = eos_masked(self.job.ignore_eos, self.job.min_tokens, self.generated);
         let looped = self.loop_abort.push(token);
         self.buffered += 1;
         let mut chunks = [None, None, None];
@@ -118,7 +144,7 @@ impl Active<'_> {
                 self.buffered = 0;
             }
         }
-        if token == 1 || self.generated == self.job.max_tokens || looped {
+        if (token == 1 && !masked) || self.generated == self.job.max_tokens || looped {
             if let Some(content) = self.decoder.finish()? {
                 push(InferenceChunk::Text { content, content_tokens: self.buffered });
                 self.buffered = 0;
@@ -127,7 +153,7 @@ impl Active<'_> {
                 push(InferenceChunk::Text { content: String::new(), content_tokens: self.buffered });
                 self.buffered = 0;
             }
-            push(InferenceChunk::Finish { finish_reason: if token == 1 { InferenceFinishReason::Stop }
+            push(InferenceChunk::Finish { finish_reason: if token == 1 && !masked { InferenceFinishReason::Stop }
                 else { InferenceFinishReason::Length } });
             self.finished = true;
             self.ticket.finishing();
@@ -776,7 +802,7 @@ pub fn exercise_packed_prefill<'w, 'a: 'w>(
         if let Some(draft) = draft.as_deref_mut() { draft.admit(id)?; }
         let (events, receive) = mpsc::unbounded_channel();
         receivers.push(receive);
-        let job = NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(),
+        let job = NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(),
             prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(),
             max_tokens: 1, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None };
         let images = super::prefix::media_keys(tokens, &[])?;
@@ -3001,8 +3027,11 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
             }
         })?;
         let selected: &[u32] = &selected;
-        let decision = cuteafd_core::verify_dspark_greedy(input,
-            selected, 1, request.job.max_tokens - request.generated)
+        let decision = cuteafd_core::verify_dspark_greedy_vocab_masked(input,
+            selected, 1,
+            !eos_masked(request.job.ignore_eos, request.job.min_tokens, request.generated),
+            |i| draft_eos_at(request.job.ignore_eos, request.job.min_tokens, request.generated, i).is_some(),
+            request.job.max_tokens - request.generated, VOCAB)
             .map_err(anyhow::Error::msg)?;
         if tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG) {
             let top_two = (offset..offset + input.len())
@@ -3037,8 +3066,8 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
         }
         accepted_drafts += decision.accepted_inputs - 1;
         emitted += decision.emitted.len();
-        let finishing = decision.emitted.contains(&1)
-            || request.generated + decision.emitted.len() >= request.job.max_tokens;
+        let finishing = draft_finishing(request.job.ignore_eos, request.job.min_tokens,
+            request.generated, &decision.emitted, request.job.max_tokens);
         let frontier = offset + decision.accepted_inputs as usize - 1;
         // Chunk-4b retention gate. Retention is the only reader of a finishing
         // frontier row, so the one-row D2H is scheduled only when a snapshot will
@@ -3455,7 +3484,7 @@ mod sampling_tests {
     fn prepared(prompt: &[u32]) -> admission::Prepared {
         let (events, _output) = mpsc::unbounded_channel();
         admission::Prepared {
-            job: NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(),
+            job: NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(),
                 finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(),
                 constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 1,
                 sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
@@ -4016,7 +4045,7 @@ mod sampling_tests {
 
         let make_active = |id: u64, sampling: P, probe: Option<std::sync::Arc<Probe>>, generated: usize| {
             let (events, _rx) = mpsc::unbounded_channel();
-            let job = NativeRequest { prefill_timing: None,
+            let job = NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None,
                 image_groups: Vec::new(), prefix_cache_source: Default::default(),
                 finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(),
                 constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(),
@@ -4624,8 +4653,14 @@ mod loop_abort_tests {
 
     fn active(dir: &tempfile::TempDir, max_tokens: usize, config: crate::shared::loop_abort::LoopAbortConfig)
         -> (Active<'static>, mpsc::UnboundedReceiver<Result<InferenceChunk, cuteafd_api::openai::NativeFailure>>) {
+        active_eos(dir, max_tokens, false, 0, config)
+    }
+
+    fn active_eos(dir: &tempfile::TempDir, max_tokens: usize, ignore_eos: bool, min_tokens: u32,
+        config: crate::shared::loop_abort::LoopAbortConfig)
+        -> (Active<'static>, mpsc::UnboundedReceiver<Result<InferenceChunk, cuteafd_api::openai::NativeFailure>>) {
         let (events, receive) = mpsc::unbounded_channel();
-        let job = NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
+        let job = NativeRequest { ignore_eos, min_tokens, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
             literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(),
             media: Vec::new(), audio: Vec::new(), max_tokens, sampling: Default::default(),
             stop_token_ids: Vec::new(), events, usage: None, probe: None };
@@ -4717,6 +4752,146 @@ mod loop_abort_tests {
                 assert_eq!(*finish_reason, InferenceFinishReason::Stop),
             other => panic!("last chunk is not Finish: {other:?}"),
         }
+    }
+
+    #[test]
+    fn eos_mask_default_off_is_false_and_token_one_stops() {
+        // Both fields unset: the mask predicate is false for every position and
+        // token 1 stops with finish_reason Stop, exactly as before.
+        for generated in 0..=8 {
+            assert!(!eos_masked(false, 0, generated));
+        }
+        assert_eq!(draft_eos_at(false, 0, 0, 0), Some(1));
+        assert!(draft_finishing(false, 0, 0, &[1], 100));
+        let dir = byte_tokenizer();
+        let (mut request, _receive) = active(&dir, 100_000, shipped());
+        let chunks = feed(&mut request, &[2, 1]);
+        assert!(request.finished);
+        assert_eq!(request.generated, 2);
+        match chunks.last().expect("a finish chunk") {
+            InferenceChunk::Finish { finish_reason } =>
+                assert_eq!(*finish_reason, InferenceFinishReason::Stop),
+            other => panic!("last chunk is not Finish: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eos_before_min_tokens_never_stops() {
+        let dir = byte_tokenizer();
+        let (mut request, _receive) = active_eos(&dir, 100_000, false, 3, shipped());
+        // The first two tokens are EOS at generated 1 and 2 (< min_tokens 3):
+        // neither stops. The EOS at generated 4 (>= 3) stops.
+        let chunks = feed(&mut request, &[1, 1, 2, 1]);
+        assert!(request.finished);
+        assert_eq!(request.generated, 4);
+        match chunks.last().expect("a finish chunk") {
+            InferenceChunk::Finish { finish_reason } =>
+                assert_eq!(*finish_reason, InferenceFinishReason::Stop),
+            other => panic!("last chunk is not Finish: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eos_at_min_tokens_stops() {
+        let dir = byte_tokenizer();
+        let (mut request, _receive) = active_eos(&dir, 100_000, false, 2, shipped());
+        let chunks = feed(&mut request, &[2, 1]);
+        assert!(request.finished);
+        assert_eq!(request.generated, 2);
+        match chunks.last().expect("a finish chunk") {
+            InferenceChunk::Finish { finish_reason } =>
+                assert_eq!(*finish_reason, InferenceFinishReason::Stop),
+            other => panic!("last chunk is not Finish: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn masked_eos_at_max_tokens_finishes_with_length() {
+        let dir = byte_tokenizer();
+        let (mut request, _receive) = active_eos(&dir, 3, false, 5, shipped());
+        let chunks = feed(&mut request, &[2, 2, 1]);
+        assert!(request.finished);
+        assert_eq!(request.generated, 3);
+        match chunks.last().expect("a finish chunk") {
+            InferenceChunk::Finish { finish_reason } =>
+                assert_eq!(*finish_reason, InferenceFinishReason::Length),
+            other => panic!("last chunk is not Finish: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ignore_eos_never_stops_on_eos() {
+        let dir = byte_tokenizer();
+        let (mut request, _receive) = active_eos(&dir, 4, true, 0, shipped());
+        let chunks = feed(&mut request, &[1, 1, 1, 1, 1]);
+        assert!(request.finished);
+        assert_eq!(request.generated, 4, "ignore_eos runs to max_tokens");
+        match chunks.last().expect("a finish chunk") {
+            InferenceChunk::Finish { finish_reason } =>
+                assert_eq!(*finish_reason, InferenceFinishReason::Length),
+            other => panic!("last chunk is not Finish: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn draft_eos_and_finishing_honor_mask() {
+        // Masked: None disables EOS stopping in the verifier and token 1 is not
+        // finishing.
+        assert_eq!(draft_eos_at(false, 3, 0, 0), None);
+        assert_eq!(draft_eos_at(false, 3, 0, 1), None);
+        assert_eq!(draft_eos_at(false, 3, 0, 2), Some(1));
+        assert_eq!(draft_eos_at(false, 3, 1, 0), None);
+        assert_eq!(draft_eos_at(false, 3, 2, 0), Some(1));
+        assert_eq!(draft_eos_at(true, 0, 0, 0), None);
+        let masked = cuteafd_core::verify_dspark_greedy_vocab_masked(
+            &[10, 1, 12], &[1, 12, 13], 1, true,
+            |i| !eos_masked(false, 3, 0 + i + 1), 8, VOCAB).unwrap();
+        assert_eq!(masked.emitted, [1, 12, 13]);
+        assert!(!masked.eos);
+        assert!(!draft_finishing(false, 3, 0, &masked.emitted, 100));
+        let unmasked = cuteafd_core::verify_dspark_greedy_vocab_masked(
+            &[10, 1, 12], &[1, 12, 13], 1, true,
+            |i| !eos_masked(false, 3, 2 + i + 1), 8, VOCAB).unwrap();
+        assert_eq!(unmasked.emitted, [1]);
+        assert!(unmasked.eos);
+        assert!(draft_finishing(false, 3, 2, &unmasked.emitted, 100));
+        // A masked first token followed by an EOS past min_tokens still finishes.
+        assert!(draft_finishing(false, 3, 0, &[2, 2, 1], 100));
+        // ignore_eos never finishes on EOS, only on the length limit.
+        assert!(!draft_finishing(true, 0, 0, &[1, 1], 100));
+        assert!(draft_finishing(true, 0, 98, &[1, 1], 100));
+    }
+
+    #[test]
+    fn draft_eos_crossing_min_tokens_stops_at_eos() {
+        // min_tokens=3, generated=0: the EOS at batch index 2 brings the
+        // generated count to 3, so it is unmasked and stops the batch there.
+        let inputs = [10, 2, 2, 1, 5];
+        let target = [2, 2, 1, 5, 6];
+        let decision = cuteafd_core::verify_dspark_greedy_vocab_masked(
+            &inputs, &target, 1, true,
+            |i| !eos_masked(false, 3, 0 + i + 1), 100, VOCAB).unwrap();
+        assert_eq!(decision.emitted, [2, 2, 1]);
+        assert!(decision.eos);
+        assert!(!decision.length_limit);
+        assert_eq!(decision.accepted_inputs, 4);
+        assert!(draft_finishing(false, 3, 0, &decision.emitted, 100));
+        let dir = byte_tokenizer();
+        let (mut request, _receive) = active_eos(&dir, 100_000, false, 3, shipped());
+        let chunks = feed(&mut request, &decision.emitted);
+        assert_eq!(request.generated, 3);
+        assert!(request.finished);
+        match chunks.last().expect("a finish chunk") {
+            InferenceChunk::Finish { finish_reason } =>
+                assert_eq!(*finish_reason, InferenceFinishReason::Stop),
+            other => panic!("last chunk is not Finish: {other:?}"),
+        }
+        // A masked EOS anchor (generated=2 < min_tokens=3) is allowed when the
+        // next token crosses min_tokens.
+        let anchor = cuteafd_core::verify_dspark_greedy_vocab_masked(
+            &[1, 2, 3], &[2, 3, 4], 1, false,
+            |i| !eos_masked(false, 3, 2 + i + 1), 100, VOCAB);
+        assert!(anchor.is_ok(), "masked EOS anchor must verify: {anchor:?}");
     }
 }
 
