@@ -1227,7 +1227,7 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
     """Real CMake configure + real Ninja build with stub exporter + real vision-owner-registry.py:
     - Total vision exports = 14 (down from 18); each of kimi, minimax, hy4f, hy4 runs ONCE.
     - Zero pointwise_tower_* directories or invocations exist.
-    - Exact 112 deduplicated objects in exact order, all emitted on disk by Ninja.
+    - Exact 113 deduplicated objects in exact order, all emitted on disk by Ninja.
     - vision-owner-registry.py runs as part of the Ninja build and emits valid vision_owner_entries.h.
     - Second Ninja build is a 0-invocation no-op.
     - Editing vision_tower_programs.py rebuilds ONLY the 4 generic tower exports.
@@ -1438,14 +1438,14 @@ def test_vision_attention_cmake_consolidates_generic_towers_and_preserves_regist
             assert edge_match is not None, f"missing ninja build edge for tower_{kind}"
             assert "vision_tower_programs.py" in edge_match.group(1), edge_match.group(1)
 
-    # 2. Verify deduplicated CUTEAFD_NATIVE_SOURCES has exact 112 entries (1 .cc + 111 unique .o) in order!
+    # 2. Verify deduplicated CUTEAFD_NATIVE_SOURCES has exact 113 entries (1 .cc + 112 unique .o) in order!
     vision_dir = build / "vision_attention"
     native_sources = [line for line in (build / "native_sources.txt").read_text().splitlines() if line.strip()]
     assert native_sources[0] == "shared/src/vision_attention_aot.cc"
-    assert len(native_sources) == 112, f"expected 112 CUTEAFD_NATIVE_SOURCES entries, got {len(native_sources)}"
+    assert len(native_sources) == 113, f"expected 113 CUTEAFD_NATIVE_SOURCES entries, got {len(native_sources)}"
     owner_objects = [line for line in native_sources if line.endswith(".o")]
     assert len(owner_objects) == len(set(owner_objects)), "duplicate .o files in CUTEAFD_NATIVE_SOURCES!"
-    assert len(owner_objects) == 111, f"expected exact 111 vision .o objects, got {len(owner_objects)}"
+    assert len(owner_objects) == 112, f"expected exact 112 vision .o objects, got {len(owner_objects)}"
     raw_objects = [line for line in (build / "owner_objects_raw.txt").read_text().splitlines() if line.strip()]
     raw_tower_objects = [obj for obj in raw_objects if "/tower_" in obj]
     assert len(raw_tower_objects) == len(set(raw_tower_objects)), "duplicate tower .o files!"
